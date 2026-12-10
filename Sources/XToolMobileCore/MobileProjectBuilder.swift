@@ -37,7 +37,9 @@ public enum MobileProjectBuilder {
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) throws -> MobileProjectBuildOutput {
         let fm = FileManager.default
+        if isCancelled() { throw CancellationError() }
         let manifest = try MobileAppManifest.load(from: project.root)
+        if isCancelled() { throw CancellationError() }
         let targets = try manifest.orderedTargets()
         let appExtensions = manifest.extensions ?? []
         let totalProgress = targets.count + appExtensions.count + 2
@@ -131,6 +133,10 @@ public enum MobileProjectBuilder {
         do {
             try stage("Preparing build")
 
+            let nativeArtifacts = try MobileNativeArtifacts.resolve(
+                manifest.nativeArtifacts, root: project.root, deploymentTarget: manifest.deploymentTarget
+            )
+
             // Direct LLD invocation bypasses the Clang driver's automatic compiler-rt
             // linkage, including __isPlatformVersionAtLeast. Resolve it before compiling
             // so an incomplete runtime fails early.
@@ -159,66 +165,22 @@ public enum MobileProjectBuilder {
                     .flatMap { try MobileProjectPaths.files($0, root: project.root) }
                     .filter { seen.insert($0).inserted }
                 let swiftSources = sources.filter { $0.pathExtension == "swift" }
-                let nativeSources = sources.filter {
-                    ["c", "m", "mm", "cpp", "cc", "cxx"].contains($0.pathExtension)
-                }
+                let nativeSources = sources.compactMap(MobileClangProjectSource.init)
                 guard !swiftSources.isEmpty || !nativeSources.isEmpty || target.moduleMap != nil else {
                     throw MobileProjectBuildError.invalid("Target \(target.name) has no compilable sources")
                 }
 
                 let headers = try (target.headerSearchPaths ?? []).map(input)
-                for (index, source) in nativeSources.enumerated() {
+                for (index, nativeSource) in nativeSources.enumerated() {
                     try checkCancellation()
                     guard engine.supportsClangFrontend else {
                         throw MobileProjectBuildError.invalid("Clang frontend is unavailable")
                     }
                     let object = targetWork.appendingPathComponent("native-\(index).o")
-                    let ext = source.pathExtension
-                    let language = [
-                        "m": "objective-c",
-                        "mm": "objective-c++",
-                        "cpp": "c++",
-                        "cc": "c++",
-                        "cxx": "c++",
-                    ][ext] ?? "c"
-                    var args = [
-                        "-triple", targetTriple,
-                        "-emit-obj",
-                        "-x", language,
-                        "-isysroot", sdk.sdkURL.path,
-                        "-mrelocation-model", "pic",
-                        "-pic-level", "2",
-                        "-fblocks",
-                        // XTool invokes Clang's frontend directly instead of the driver.
-                        // Match the driver's Darwin/GCC compatibility macros so Apple
-                        // SDK headers don't reject the compiler or hide C declarations.
-                        "-fgnuc-version=4.2.1",
-                        "-O0",
-                    ]
-                    // Match Apple's Clang C++ header search order. libc++ must come
-                    // before Clang's builtin wrappers and the SDK C headers because
-                    // libc++ compatibility wrappers use #include_next to reach them.
-                    if language.contains("++") {
-                        args += [
-                            "-std=c++17",
-                            "-fcxx-exceptions",
-                            "-fexceptions",
-                            "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include/c++/v1").path,
-                        ]
-                    }
-                    if let clang = sdk.clangBuiltinHeaders {
-                        args += [
-                            "-resource-dir", clang.deletingLastPathComponent().path,
-                            "-internal-isystem", clang.path,
-                        ]
-                    }
-                    args += [
-                        "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include").path,
-                        "-iframework", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path,
-                    ]
-                    if language.hasPrefix("objective-c") {
-                        args += ["-fobjc-runtime=ios-\(manifest.deploymentTarget)", "-fobjc-arc"]
-                    }
+                    let source = nativeSource.url
+                    var args = nativeSource.frontendArguments(
+                        triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk
+                    )
                     for header in headers { args += ["-I", header.path] }
                     args += (target.cFlags ?? []).map(expand)
                     args += [source.path, "-o", object.path]
@@ -334,6 +296,7 @@ public enum MobileProjectBuilder {
             link += ["-F", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path]
             for path in manifest.librarySearchPaths ?? [] { link += ["-L", try input(path).path] }
             link += objects.map(\.path)
+            link += nativeArtifacts.map(\.path)
             for path in manifest.linkFiles ?? [] { link.append(try input(path).path) }
             link.append(compilerRuntime.path)
             link += ["-lSystem", "-lobjc", "-lc++"]
@@ -475,6 +438,10 @@ public enum MobileProjectBuilder {
             }
 
             try stage("Packaging unsigned IPA")
+            try checkCancellation()
+            // Do not publish a build that was cancelled during packaging.
+            let stagedIPA = work.appendingPathComponent(".\(manifest.name)-pending.ipa")
+            defer { try? fm.removeItem(at: stagedIPA) }
             try MobileIPAPackager.packageUnsignedIPA(
                 executableURL: executable,
                 configuration: MobileIPAConfiguration(
@@ -488,8 +455,10 @@ public enum MobileProjectBuilder {
                 ),
                 additionalFiles: files,
                 additionalInfoPlist: extraPlist,
-                outputURL: ipa
+                outputURL: stagedIPA
             )
+            try checkCancellation()
+            try fm.moveItem(at: stagedIPA, to: ipa)
             report("SUCCESS: \(ipa.lastPathComponent)")
             report("Build progress: \(totalProgress)/\(totalProgress)")
             try MobileBuildLogRecovery.checkpoint(
@@ -499,7 +468,7 @@ public enum MobileProjectBuilder {
             )
             return MobileProjectBuildOutput(ipaURL: ipa, logURL: logURL)
         } catch {
-            report("BUILD FAILED: \(error)")
+            report(error is CancellationError ? "BUILD CANCELLED" : "BUILD FAILED: \(error)")
             try? MobileBuildLogRecovery.checkpoint(
                 in: work,
                 stage: currentStage,

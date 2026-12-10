@@ -22,6 +22,7 @@ public struct MobileAppManifest: Codable, Sendable {
     public var reuseBundledRuntime: Bool?
     public var extensions: [AppExtension]?
     public var binaryFrameworks: [BinaryFramework]?
+    public var nativeArtifacts: [NativeArtifact]?
 
     public struct Target: Codable, Sendable {
         public var name: String
@@ -48,6 +49,19 @@ public struct MobileAppManifest: Codable, Sendable {
         public var checksum: String
     }
 
+    /// A precompiled, project-local iOS arm64 static library or object file.
+    public struct NativeArtifact: Codable, Sendable {
+        public enum Language: String, Codable, Sendable {
+            case rust, zig, c, cpp, objectiveC = "objective-c", objectiveCpp = "objective-c++", other
+        }
+        public var language: Language
+        public var path: String
+        public init(language: Language, path: String) {
+            self.language = language
+            self.path = path
+        }
+    }
+
     /// One embedded Foundation-style app extension (.appex).
     ///
     /// XTool Mobile links these with Foundation's `_NSExtensionMain`, then embeds
@@ -65,6 +79,7 @@ public struct MobileAppManifest: Codable, Sendable {
         public var librarySearchPaths: [String]?
         public var moduleSearchPaths: [String]?
         public var linkerFlags: [String]?
+        public var nativeArtifacts: [NativeArtifact]?
     }
 
     public static let filename = "xtool-mobile.json"
@@ -72,9 +87,10 @@ public struct MobileAppManifest: Codable, Sendable {
     public static func load(from root: URL) throws -> Self {
         let url = root.appendingPathComponent(filename)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            throw MobileProjectBuildError.invalid(
-                "This project needs xtool-mobile.json. For SwiftPM projects, prepare it with scripts/prepare-mobile-project.py on your build host first."
-            )
+            if !MobileXcodeProject.candidates(in: root).isEmpty {
+                return try MobileXcodeProject.manifest(in: root)
+            }
+            throw MobileProjectBuildError.invalid(MobileBuildCheck.summary(in: root))
         }
         var manifest = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
         // Validate user-controlled URLs/checksums before any network access.

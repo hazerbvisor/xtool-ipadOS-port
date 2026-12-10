@@ -7,8 +7,8 @@ TOOLCHAIN="$DEVELOPER/Toolchains/XcodeDefault.xctoolchain"
 OUT_ROOT="${1:-$PWD/.build/XToolMobileRuntime}"
 OUT_DEVELOPER="$OUT_ROOT/Developer"
 ARCHIVE="$OUT_ROOT.tar"
-RUNTIME_REV="swift-sdk-v7-validated-swift-shims"
-REQUIRED_HOST_SWIFT="6.3.2"
+RUNTIME_REV="${XTOOL_RUNTIME_REVISION:-swift-sdk-v7-validated-swift-shims}"
+REQUIRED_HOST_SWIFT="${XTOOL_REQUIRED_HOST_SWIFT:-6.3.2}"
 
 if [[ ! -d "$DEVELOPER/Platforms/iPhoneOS.platform" ]]; then
   echo "error: missing iPhoneOS.platform under $DEVELOPER" >&2
@@ -27,11 +27,12 @@ if [[ -z "$HOST_SWIFTC" || ! -x "$HOST_SWIFTC" ]]; then
 fi
 
 HOST_SWIFT_VERSION="$("$HOST_SWIFTC" --version 2>&1 | head -n 1 || true)"
-if [[ "$HOST_SWIFT_VERSION" != *"Swift version $REQUIRED_HOST_SWIFT"* ]]; then
-  echo "error: Xcode 26.5 mobile runtime currently requires host Swift $REQUIRED_HOST_SWIFT" >&2
+HOST_SWIFT_NUMBER="$(sed -nE 's/.*Swift version ([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' <<<"$HOST_SWIFT_VERSION")"
+if [[ "$HOST_SWIFT_NUMBER" != "$REQUIRED_HOST_SWIFT" ]]; then
+  echo "error: This mobile runtime requires host Swift $REQUIRED_HOST_SWIFT" >&2
   echo "active swiftc: $HOST_SWIFTC" >&2
   echo "reported:      ${HOST_SWIFT_VERSION:-unknown}" >&2
-  echo "Select/install Swift $REQUIRED_HOST_SWIFT, then rerun the mobile alignment script." >&2
+  echo "Select/install Swift $REQUIRED_HOST_SWIFT, then rerun the runtime preparation." >&2
   exit 1
 fi
 
@@ -41,9 +42,8 @@ fi
 # mixing Apple/Xcode builtin headers with a swift.org frontend can produce the
 # misleading "Please select a toolchain which matches the SDK" diagnostic.
 #
-# Xcode 26.5's SDK interfaces identify themselves as Apple Swift 6.3.2. The
-# matching xcross configuration is upstream Swift 6.3.2 plus these rebound
-# builtin headers, so keep the runtime and embedded frontend on that pair.
+# Keep the host compiler, embedded frontend and rebound builtin headers on
+# the same Swift release. A newer toolchain is not an SDK-only replacement.
 HOST_SWIFTC_REAL="$(readlink -f "$HOST_SWIFTC" 2>/dev/null || printf '%s' "$HOST_SWIFTC")"
 HOST_SWIFT_BIN="$(dirname "$HOST_SWIFTC_REAL")"
 HOST_CLANG="${XTOOL_HOST_CLANG:-$HOST_SWIFT_BIN/clang}"
@@ -116,7 +116,11 @@ SDK_DIR="$OUT_DEVELOPER/Platforms/iPhoneOS.platform/Developer/SDKs"
 # versioned symlink such as iPhoneOS26.5.sdk -> iPhoneOS.sdk. Do not filter with
 # `-type d` here: that drops the versioned symlink and leaves us with a basename
 # that contains no version. Prefer an explicitly versioned entry when present.
-IOS_SDK="$(find "$SDK_DIR" -maxdepth 1 -name 'iPhoneOS[0-9]*.sdk' -print 2>/dev/null | sort -V | tail -1 || true)"
+if [[ -n "${XTOOL_IOS_SDK_PATH:-}" ]]; then
+  IOS_SDK="$SDK_DIR/$(basename "$XTOOL_IOS_SDK_PATH")"
+else
+  IOS_SDK="$(find "$SDK_DIR" -maxdepth 1 -name 'iPhoneOS[0-9]*.sdk' -print 2>/dev/null | sort -V | tail -1 || true)"
+fi
 if [[ -z "$IOS_SDK" ]]; then
   IOS_SDK="$SDK_DIR/iPhoneOS.sdk"
 fi
@@ -148,6 +152,11 @@ PY
 fi
 if [[ -z "$SDK_VERSION" ]]; then
   echo "error: unable to derive iPhoneOS SDK version from $IOS_SDK" >&2
+  exit 1
+fi
+
+if [[ -n "${XTOOL_REQUIRED_IOS_SDK:-}" && "$SDK_VERSION" != "$XTOOL_REQUIRED_IOS_SDK" ]]; then
+  echo "error: expected iPhoneOS SDK $XTOOL_REQUIRED_IOS_SDK, found $SDK_VERSION" >&2
   exit 1
 fi
 
@@ -286,7 +295,7 @@ expected = Path(sys.argv[2]).resolve()
 if re.search(r"rebuilding module 'Swift' from interface", diagnostics):
     raise SystemExit('error: Swift was rebuilt from its interface instead of using the bundled prebuilt module')
 
-# Swift 6.3.2's module_loaded remark reports both the source interface and the
+# The module_loaded remark reports both the source interface and the
 # loaded binary. Check the loaded field, not merely a mention of the cache.
 loaded_paths = re.findall(
     r"loaded module 'Swift'; source: '[^'\n]*', loaded: '([^'\n]+)'",
@@ -392,7 +401,7 @@ printf '%s\n' "$RUNTIME_REV" > "$OUT_ROOT/XToolRuntimeRevision.txt"
   echo "xtool prebuilt Swift module: $XTOOL_SWIFT_MODULE"
 } > "$OUT_ROOT/HostToolchainBinding.txt"
 
-cat > "$OUT_ROOT/README.txt" <<'EOF'
+cat > "$OUT_ROOT/README.txt" <<EOF
 XToolMobileRuntime
 
 Prepared iPhoneOS SDK/runtime tree for xtool on iPadOS.
@@ -400,10 +409,10 @@ This bundle intentionally does not contain a runnable swift/swiftc/swift-fronten
 The compiler implementation is embedded into xtool and invoked in-process.
 Swift SDK metadata is preserved so the mobile frontend can mirror the same
 cross-SDK configuration used by the successful desktop/Linux xtool build.
-The bundled Swift Clang builtin headers are rebound to the host Swift 6.3.2
-compiler toolchain, matching the Xcode 26.5 cross-SDK preparation used by xcross.
+The bundled Swift Clang builtin headers are rebound to the host Swift
+$REQUIRED_HOST_SWIFT compiler toolchain for iPhoneOS SDK $SDK_VERSION.
 A Swift.swiftmodule compiled from the Apple textual SDK interface by upstream
-Swift 6.3.2 is bundled under iphoneos/xtool-prebuilt-modules so the iPad frontend
+Swift $REQUIRED_HOST_SWIFT is bundled under iphoneos/xtool-prebuilt-modules so the iPad frontend
 does not need to rebuild Apple's standard-library interface at runtime. The
 module uses hash-based dependency records and is validated before packaging.
 EOF

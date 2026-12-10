@@ -80,6 +80,10 @@ struct IDEProjectToolsView: View {
     let prepareMutation: () throws -> Void
     let onChanged: () -> Void
     let onOpen: (URL, Int) -> Void
+    let canChangeSDK: () -> Bool
+    let onSDKChanged: (PreparedToolchain) -> Void
+    var frameworkProbeEngine: (any MobileProjectCompiler)? = nil
+    var onFrameworkProbeRunningChanged: ((Bool) -> Void)? = nil
     @State private var tab = "Files"
     @State private var path = ""
     @State private var newPath = ""
@@ -99,8 +103,14 @@ struct IDEProjectToolsView: View {
     @State private var sdkImportTask: Task<Void, Never>?
     @State private var sdkImportProgress = 0.0
     @State private var sdkImportStatus = "Choose an Xcode .xip to install its complete iPhoneOS SDK."
-    @State private var installedSDKs: [String] = []
-    @State private var activeSDKName: String?
+    @State private var installedSDKs: [PreparedToolchain.InstalledSDK] = []
+    @State private var frameworkInventory: [String] = []
+    @State private var frameworkQuery = ""
+    @State private var frameworkInventoryError = ""
+    @State private var frameworkProbeTask: Task<MobileSDKFrameworkProbeReport, any Error>?
+    @State private var frameworkProbeSelected: String?
+    @State private var frameworkProbeReport: MobileSDKFrameworkProbeReport?
+    @State private var frameworkProbeError = ""
 
     private var builds: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -308,7 +318,7 @@ struct IDEProjectToolsView: View {
                 } label: {
                     Label("Choose Xcode .xip…", systemImage: "doc.badge.plus")
                 }
-                .disabled(sdkImportTask != nil)
+                .disabled(sdkImportTask != nil || frameworkProbeTask != nil)
 
                 if sdkImportTask != nil {
                     ProgressView(value: sdkImportProgress)
@@ -326,40 +336,147 @@ struct IDEProjectToolsView: View {
                 }
             }
 
-            Section("Installed SDKs") {
+            Section("Managed SDKs") {
                 if installedSDKs.isEmpty {
-                    Text("No iPhoneOS SDK detected in XToolMobileRuntime.")
+                    Text("No SDK found in the managed runtime.")
                         .foregroundStyle(.secondary)
-                } else {
-                    ForEach(installedSDKs, id: \.self) { sdk in
-                        HStack {
-                            Image(systemName: sdk == activeSDKName ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(sdk == activeSDKName ? .green : .secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(sdk)
-                                if sdk == activeSDKName {
-                                    Text("Active for builds")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
+                }
+                ForEach(installedSDKs) { sdk in
+                    HStack {
+                        Image(systemName: sdk.isActive ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(sdk.isActive ? .green : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(sdk.name)
+                            Text(sdk.blocker ?? (sdk.isActive ? "Selected in managed runtime" : "Ready to select"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !sdk.isActive && sdk.blocker == nil {
+                            Button("Use SDK") { activateSDK(sdk.name) }
+                                .buttonStyle(.bordered)
+                                .disabled(sdkImportTask != nil || !canChangeSDK())
                         }
                     }
+                    .accessibilityElement(children: .contain)
                 }
                 Button("Refresh SDK list") { loadSDKStatus() }
                     .disabled(sdkImportTask != nil)
-            }
-
-            Section("Compatibility") {
-                Text("A newly imported SDK is activated only when XTool also has the matching prebuilt Swift stdlib module. Otherwise the SDK stays installed while the current compatible SDK remains active, preventing the compiler runtime from being broken by an SDK-only upgrade.")
+                Text("New versions are installed beside the existing SDK. Choose a compatible SDK to switch or roll back. An SDK import does not update the signed compiler.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Public frameworks") {
+                if !frameworkInventoryError.isEmpty {
+                    Text(frameworkInventoryError).foregroundStyle(.secondary)
+                } else if frameworkInventory.isEmpty {
+                    Text("Select a compatible SDK to see its framework inventory.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    DisclosureGroup("\(frameworkInventory.count) frameworks in the selected SDK") {
+                        TextField("Search frameworks", text: $frameworkQuery)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        ForEach(frameworkInventory.filter {
+                            frameworkQuery.isEmpty || $0.localizedCaseInsensitiveContains(frameworkQuery)
+                        }, id: \.self) { name in
+                            Button {
+                                runFrameworkProbe(name)
+                            } label: {
+                                HStack {
+                                    Text(name).font(.system(.body, design: .monospaced))
+                                    Spacer()
+                                    if frameworkProbeTask != nil, frameworkProbeSelected == name {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "checkmark.shield").foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .disabled(frameworkProbeEngine == nil || frameworkProbeTask != nil
+                                      || sdkImportTask != nil || !canChangeSDK())
+                            .accessibilityHint("Tests Swift import and Mach-O SDK linking")
+                        }
+                    }
+                    if frameworkProbeTask != nil {
+                        Text("Checking \(frameworkProbeSelected ?? "framework")…")
+                        Button("Cancel verification", role: .destructive) { frameworkProbeTask?.cancel() }
+                    }
+                    if let report = frameworkProbeReport,
+                       report.sdkName == installedSDKs.first(where: { $0.isActive })?.name {
+                        Text("\(report.framework) · arm64 iOS \(report.deploymentTarget)").font(.headline)
+                        frameworkProbeStatus("Swift import", report.swiftImport)
+                        frameworkProbeStatus("Mach-O link", report.machOLink)
+                    }
+                    if !frameworkProbeError.isEmpty {
+                        Text(frameworkProbeError).textSelection(.enabled)
+                    }
+                    Text(frameworkProbeEngine == nil
+                        ? "Install a compiler engine to verify SDK frameworks."
+                        : "Tap a framework to test it. These checks don’t prove every API works or that an app can run.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
 
+    @ViewBuilder
+    private func frameworkProbeStatus(_ label: String, _ status: MobileSDKFrameworkProbeReport.Status) -> some View {
+        switch status {
+        case .passed:
+            Label("\(label): passed", systemImage: "checkmark.circle")
+        case .failed(let details), .unavailable(let details):
+            let result = if case .failed = status { "failed" } else { "unavailable" }
+            DisclosureGroup("\(label): \(result)") {
+                Text(details).font(.caption).textSelection(.enabled)
+            }
+        }
+    }
+
+    private func runFrameworkProbe(_ framework: String) {
+        guard let engine = frameworkProbeEngine, frameworkProbeTask == nil,
+              sdkImportTask == nil, canChangeSDK() else { return }
+        frameworkProbeSelected = framework
+        frameworkProbeReport = nil
+        frameworkProbeError = ""
+        onFrameworkProbeRunningChanged?(true)
+        let probe = Task.detached(priority: .userInitiated) {
+            let toolchain = PreparedToolchain(root: try MobileXcodeSDKInstaller.canonicalRuntimeRoot())
+            return try MobileSDKFrameworkProbe.run(framework: framework, toolchain: toolchain, engine: engine,
+                                                    isCancelled: { Task.isCancelled })
+        }
+        frameworkProbeTask = probe
+        Task { @MainActor in
+            defer {
+                frameworkProbeTask = nil
+                onFrameworkProbeRunningChanged?(false)
+            }
+            do { frameworkProbeReport = try await probe.value }
+            catch is CancellationError { frameworkProbeError = "Verification cancelled." }
+            catch { frameworkProbeError = String(describing: error) }
+        }
+    }
+
+    private func activateSDK(_ name: String) {
+        guard sdkImportTask == nil, frameworkProbeTask == nil, canChangeSDK() else {
+            sdkImportStatus = "Wait for the current build or import before switching SDKs."
+            return
+        }
+        do {
+            let runtime = PreparedToolchain(root: try MobileXcodeSDKInstaller.canonicalRuntimeRoot())
+            try runtime.activateInstalledSDK(named: name)
+            sdkImportStatus = "Selected \(name). Earlier SDKs remain available for rollback."
+            onSDKChanged(runtime)
+        } catch {
+            sdkImportStatus = "SDK selection unchanged: \(error)"
+        }
+        loadSDKStatus()
+    }
+
     private func beginSDKImport(_ result: Result<[URL], Error>) {
+        guard frameworkProbeTask == nil else { return }
         switch result {
         case .failure(let error):
             sdkImportStatus = "Could not open XIP: \(error.localizedDescription)"
@@ -395,7 +512,7 @@ struct IDEProjectToolsView: View {
                     }
                     await MainActor.run {
                         sdkImportProgress = 1
-                        sdkImportStatus = "\(importResult.activationMessage) \(importResult.filesWritten) SDK files written."
+                        sdkImportStatus = "\(importResult.activationMessage) \(importResult.filesWritten) SDK files extracted from the archive."
                     }
                 } catch is CancellationError {
                     await MainActor.run {
@@ -411,23 +528,17 @@ struct IDEProjectToolsView: View {
     }
 
     private func loadSDKStatus() {
+        installedSDKs = []
+        frameworkInventory = []
+        frameworkInventoryError = ""
         do {
-            let runtimeRoot = try MobileXcodeSDKInstaller.canonicalRuntimeRoot()
-            let toolchain = PreparedToolchain(root: runtimeRoot)
-            let sdkDirectory = toolchain.iPhoneOSPlatform
-                .appendingPathComponent("Developer/SDKs", isDirectory: true)
-            installedSDKs = ((try? FileManager.default.contentsOfDirectory(
-                at: sdkDirectory,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            )) ?? [])
-                .filter { $0.pathExtension == "sdk" && $0.lastPathComponent.hasPrefix("iPhoneOS") }
-                .map(\.lastPathComponent)
-                .sorted()
-            activeSDKName = try? toolchain.iPhoneOSSDK().lastPathComponent
+            let toolchain = PreparedToolchain(root: try MobileXcodeSDKInstaller.canonicalRuntimeRoot())
+            installedSDKs = try toolchain.installedSDKs()
+            if let active = installedSDKs.first(where: { $0.isActive && $0.blocker == nil }) {
+                frameworkInventory = try toolchain.publicFrameworks(in: active.name)
+            }
         } catch {
-            installedSDKs = []
-            activeSDKName = nil
+            frameworkInventoryError = String(describing: error)
         }
     }
 

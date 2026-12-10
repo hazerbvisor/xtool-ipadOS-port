@@ -75,7 +75,7 @@ public enum MobileXcodeSDKInstaller {
         ).first else {
             throw MobileSDKImportError.runtimeUnavailable("Application Support directory is missing")
         }
-        return applicationSupport.appendingPathComponent("XToolMobileRuntime", isDirectory: true)
+        return applicationSupport.appendingPathComponent(PreparedToolchain.bundledRuntimeDirectoryName, isDirectory: true)
     }
 
     public static func importFromXcodeXIP(
@@ -119,52 +119,29 @@ public enum MobileXcodeSDKInstaller {
             progress: progress
         )
 
-        var installed: [String] = []
-        for name in extraction.sdkNames.sorted(by: sdkNameLessThan) {
+        let names = extraction.sdkNames.sorted(by: sdkNameLessThan)
+        guard !names.isEmpty else { throw MobileSDKImportError.noSDKFound }
+        // Validate the whole batch before moving anything. Never replace an
+        // installed SDK, even when the archive contains the same version.
+        for name in names {
             try Task.checkCancellation()
-            let staged = stagingRoot.appendingPathComponent(name, isDirectory: true)
-            try validateSDK(at: staged, name: name, fileManager: fileManager)
+            try validateSDK(at: stagingRoot.appendingPathComponent(name, isDirectory: true), name: name, fileManager: fileManager)
+        }
+        var installed: [String] = []
+        for name in names {
+            try Task.checkCancellation()
             let destination = sdkDirectory.appendingPathComponent(name, isDirectory: true)
-            try replaceDirectoryAtomically(
-                staged,
-                destination: destination,
-                fileManager: fileManager
-            )
+            if fileManager.fileExists(atPath: destination.path) ||
+                (try? fileManager.destinationOfSymbolicLink(atPath: destination.path)) != nil { continue }
+            try fileManager.moveItem(at: stagingRoot.appendingPathComponent(name, isDirectory: true), to: destination)
             installed.append(name)
         }
 
-        guard !installed.isEmpty else {
-            throw MobileSDKImportError.noSDKFound
-        }
-
-        let activationCandidate = installed.sorted(by: sdkNameLessThan).last!
-        let activationURL = sdkDirectory.appendingPathComponent(activationCandidate, isDirectory: true)
-        let canActivate = toolchain.hasPrebuiltSwiftModule(
-            for: activationURL,
-            fileManager: fileManager
-        )
-
-        let activeName: String?
-        let activationMessage: String
-        if canActivate {
-            try toolchain.setPreferrediPhoneOSSDK(
-                named: activationCandidate,
-                fileManager: fileManager
-            )
-            activeName = activationCandidate
-            activationMessage = "Installed and activated \(activationCandidate)."
-        } else if let oldSelected {
-            try toolchain.setPreferrediPhoneOSSDK(
-                named: oldSelected.lastPathComponent,
-                fileManager: fileManager
-            )
-            activeName = oldSelected.lastPathComponent
-            activationMessage = "Installed \(activationCandidate), but kept \(oldSelected.lastPathComponent) active because XTool does not have a matching prebuilt Swift stdlib module for the imported SDK yet."
-        } else {
-            activeName = nil
-            activationMessage = "Installed \(activationCandidate), but it cannot be activated until XTool has a matching prebuilt Swift stdlib module."
-        }
-
+        let activeName = oldSelected?.lastPathComponent
+        let filesMessage = installed.isEmpty ? "Those SDK versions were already present; nothing was replaced."
+            : "Installed \(installed.joined(separator: ", "))."
+        let activationMessage = filesMessage + (activeName.map { " \($0) remains active." } ?? " No SDK was activated.")
+            + " Choose a compatible SDK in the SDK list when ready."
         await progress(.init(progress: 1, message: activationMessage))
         return MobileSDKImportResult(
             installedSDKNames: installed,
@@ -195,33 +172,6 @@ public enum MobileXcodeSDKInstaller {
             throw MobileSDKImportError.invalidSDK(
                 "\(name) is missing SDKSettings.json, System/Library/Frameworks, or usr/lib"
             )
-        }
-    }
-
-    private static func replaceDirectoryAtomically(
-        _ source: URL,
-        destination: URL,
-        fileManager: FileManager
-    ) throws {
-        let parent = destination.deletingLastPathComponent()
-        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
-        guard fileManager.fileExists(atPath: destination.path) else {
-            try fileManager.moveItem(at: source, to: destination)
-            return
-        }
-
-        let backup = parent.appendingPathComponent(
-            ".\(destination.lastPathComponent).xtool-backup-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try fileManager.moveItem(at: destination, to: backup)
-        do {
-            try fileManager.moveItem(at: source, to: destination)
-            try? fileManager.removeItem(at: backup)
-        } catch {
-            try? fileManager.removeItem(at: destination)
-            try? fileManager.moveItem(at: backup, to: destination)
-            throw error
         }
     }
 

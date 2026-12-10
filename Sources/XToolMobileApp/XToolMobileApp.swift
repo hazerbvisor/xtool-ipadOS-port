@@ -16,6 +16,12 @@ private struct MobileIDEView: View {
     private let capabilities = MobilePlatformCapabilities.current()
 
     @State private var project: MobileProject?
+    @State private var buildCheck = ""
+    @State private var buildRoutes: [MobileBuildCheck.Entry] = []
+    @State private var selectedBuildRoot: URL?
+    @State private var buildScan = UUID()
+    @State private var scanningBuildRoutes = false
+    @State private var isRunningFrameworkProbe = false
     @State private var toolchain: PreparedToolchain?
     @State private var helloPlan: MobileCompilerPlan?
     @State private var compilerEngine: MobileCompilerEngine?
@@ -335,7 +341,7 @@ private struct MobileIDEView: View {
                     Image(systemName: "folder")
                         .font(.system(size: 35))
                         .foregroundStyle(.secondary)
-                    Text("Open a Swift project")
+                    Text("Open a project")
                         .font(.callout.weight(.medium))
                     Text("Files appear here and open directly in the editor.")
                         .font(.caption)
@@ -360,6 +366,38 @@ private struct MobileIDEView: View {
                         }
                         .padding(.horizontal, 9)
                         .frame(height: 27)
+
+                        if let project {
+                            Text(buildCheck)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 9)
+                                .padding(.bottom, 5)
+                                .accessibilityLabel("Build Check: " + buildCheck)
+                                .contextMenu {
+                                    Button("Refresh Build Check") { checkBuildRoutes(for: project.root) }
+                                }
+                            if buildRoutes.count > 1 {
+                                Menu {
+                                    ForEach(buildRoutes) { entry in
+                                        Button {
+                                            selectBuildRoute(entry)
+                                        } label: {
+                                            Label(entry.relativePath + " · " + entry.route.rawValue,
+                                                  systemImage: entry.root == selectedBuildRoot ? "checkmark" : "folder")
+                                        }
+                                    }
+                                } label: {
+                                    Label("Choose build target", systemImage: "arrow.triangle.branch")
+                                        .font(.caption)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 9)
+                                .padding(.bottom, 5)
+                                .disabled(isBuilding)
+                            }
+                        }
 
                         ForEach(filteredNavigatorEntries) { entry in
                             Button {
@@ -472,7 +510,8 @@ private struct MobileIDEView: View {
                     language: document.language,
                     command: editorCommand,
                     symbols: completionSymbols,
-                    diagnostics: diagnosticsFor(document.url)
+                    diagnostics: diagnosticsFor(document.url),
+                    editable: !githubClient.busy
                 )
                 if findVisible { findBar }
                 ForEach(diagnosticsFor(document.url).prefix(4)) { diagnostic in
@@ -604,7 +643,7 @@ private struct MobileIDEView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.borderedProminent)
-        .disabled(project == nil || !nativePipelineReady || isBuilding)
+        .disabled(project == nil || !nativePipelineReady || isBuilding || selectedLocalRoute == nil)
 
         if let latestIPA {
             ShareLink(item: latestIPA) {
@@ -774,8 +813,28 @@ private struct MobileIDEView: View {
         NavigationStack {
             IDEProjectToolsView(root: project?.root, initialPath: toolsPath, initialTab: toolsTab,
                 prepareMutation: saveAllDocuments, onChanged: refreshFilesAfterMutation,
-                onOpen: { url, line in showingTools = false; openLocation(url, line: line) })
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingTools = false } } }
+                onOpen: { url, line in
+                    guard !isRunningFrameworkProbe else { return }
+                    showingTools = false
+                    openLocation(url, line: line)
+                },
+                canChangeSDK: { !isBuilding },
+                onSDKChanged: { runtime in
+                    if toolchain == nil || toolchain?.root == runtime.root {
+                        toolchain = runtime
+                        toolchainSource = "Managed runtime"
+                        helloPlan = nil
+                        appendLog("Managed SDK active: \(sdkDisplayName(runtime))")
+                    } else {
+                        appendLog("Managed SDK saved. Builds still use the external SDK selected from Files.")
+                    }
+                },
+                frameworkProbeEngine: compilerEngine,
+                onFrameworkProbeRunningChanged: { isRunningFrameworkProbe = $0 })
+                .interactiveDismissDisabled(isRunningFrameworkProbe)
+                .toolbar { ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showingTools = false }.disabled(isRunningFrameworkProbe)
+                } }
         }
     }
     private var githubSheet: some View {
@@ -818,7 +877,7 @@ private struct MobileIDEView: View {
             }
             if let id = secondDocumentID, let document = documents.first(where: { $0.id == id }) {
                 IDECodeEditor(text: textBinding(for: id), language: document.language,
-                    symbols: completionSymbols, diagnostics: diagnosticsFor(document.url)).id(id)
+                    symbols: completionSymbols, diagnostics: diagnosticsFor(document.url), editable: !githubClient.busy).id(id)
             } else { Text("Open a second file to edit side by side.").foregroundStyle(.secondary); Spacer() }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -934,7 +993,7 @@ private struct MobileIDEView: View {
     }
 
     private var isBuilding: Bool {
-        isCompilingHello || isRunningNativeProbe || isBuildingProject || isPreparingBundledRuntime
+        isCompilingHello || isRunningNativeProbe || isBuildingProject || isPreparingBundledRuntime || isRunningFrameworkProbe
     }
 
     private var engineReady: Bool {
@@ -1050,15 +1109,52 @@ private struct MobileIDEView: View {
         } catch { appendLog("Could not create example: \(error)") }
     }
 
+    private var selectedLocalRoute: MobileBuildCheck.Entry? {
+        guard !scanningBuildRoutes else { return nil }
+        return buildRoutes.first { $0.root == selectedBuildRoot && $0.permitsLocalBuild }
+    }
+
+    private func selectBuildRoute(_ entry: MobileBuildCheck.Entry) {
+        selectedBuildRoot = entry.root
+        let notices = entry.hostConfigs.joined(separator: " ")
+        let suffix = notices.isEmpty ? "" : " " + notices
+        buildCheck = entry.summary + suffix
+        appendLog("Build Check · \(entry.relativePath): \(buildCheck)")
+    }
+
+    private func checkBuildRoutes(for root: URL) {
+        let scan = UUID()
+        buildScan = scan
+        let priorSelection = selectedBuildRoot
+        scanningBuildRoutes = true
+        buildCheck = "Checking this workspace without running build scripts…"
+        Task {
+            let routes = await Task.detached(priority: .utility) {
+                MobileBuildCheck.discover(in: root)
+            }.value
+            guard buildScan == scan, project?.root == root else { return }
+            scanningBuildRoutes = false
+            buildRoutes = routes
+            let local = routes.filter(\.permitsLocalBuild)
+            let initial = routes.first(where: { $0.root == priorSelection }) ??
+                routes.first(where: { $0.relativePath == "." && $0.permitsLocalBuild }) ??
+                (local.count == 1 ? local.first : nil) ?? routes.first
+            if let initial { selectBuildRoute(initial) }
+        }
+    }
+
     private func buildProjectIPA() {
-        guard !isBuilding, !githubClient.busy, let project, let toolchain, let engine = compilerEngine else { return }
+        guard !isBuilding, !githubClient.busy, project != nil, let toolchain, let engine = compilerEngine else { return }
+        guard let route = selectedLocalRoute else { appendLog("No local build target. Check the Build Check details or choose another target."); return }
+        let project = MobileProject(root: route.root)
         do {
             // Save every edited tab. A failed save must stop the build.
             for index in documents.indices where documents[index].isDirty {
                 try documents[index].text.write(to: documents[index].url, atomically: true, encoding: .utf8)
                 documents[index].isDirty = false
             }
-            _ = try MobileAppManifest.load(from: project.root)
+            // The detached builder loads and validates the manifest once.
+            // Resolving binary frameworks here could block the UI.
             let output = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                 appropriateFor: nil, create: true).appendingPathComponent("Builds")
             let progress = MobileBuildProgress()
@@ -1153,7 +1249,7 @@ private struct MobileIDEView: View {
         }
 
         let extractedRoot = applicationSupport.appendingPathComponent(
-            "XToolMobileRuntime",
+            PreparedToolchain.bundledRuntimeDirectoryName,
             isDirectory: true
         )
 
@@ -1239,8 +1335,9 @@ private struct MobileIDEView: View {
             diagnostics = []
             refreshCompletionSymbols()
             appendLog("project: \(selected.name)")
-            appendLog(FileManager.default.fileExists(atPath: url.appendingPathComponent(MobileAppManifest.filename).path)
-                ? "Mobile build configuration: found" : "SwiftPM project: prepare xtool-mobile.json before building on-device")
+            buildRoutes = []
+            selectedBuildRoot = nil
+            checkBuildRoutes(for: url)
             appendLog("navigator: \(navigatorEntries.filter { !$0.isDirectory }.count) editable files")
         } catch {
             appendLog("project import failed: \(String(describing: error))")
@@ -1251,15 +1348,21 @@ private struct MobileIDEView: View {
         guard !isBuilding else { appendLog("Wait for the current build before changing SDKs."); return }
         do {
             guard let url = try result.get().first else { return }
-            releaseSecurityScope(for: toolchainScopeURL)
-            _ = url.startAccessingSecurityScopedResource()
-
+            let scoped = url.startAccessingSecurityScopedResource()
             let selected = PreparedToolchain(root: url)
-            try selected.validate()
-            let sdk = try selected.iPhoneOSSDK()
+            let sdk: URL
+            do {
+                try selected.validate()
+                sdk = try selected.iPhoneOSSDK()
+            } catch {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                throw error
+            }
+            releaseSecurityScope(for: toolchainScopeURL)
             toolchain = selected
-            toolchainScopeURL = url
+            toolchainScopeURL = scoped ? url : nil
             toolchainSource = "Files"
+            helloPlan = nil
             appendLog("external Darwin SDK tree: valid")
             appendLog("SDK: \(sdk.lastPathComponent)")
         } catch {

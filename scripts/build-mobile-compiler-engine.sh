@@ -44,20 +44,20 @@ find_versioned_exec() {
   return 1
 }
 
-IOS_SDK=""
-if [[ -d "$IOS_PLATFORM/Developer/SDKs" ]]; then
+IOS_SDK="${XTOOL_IOS_SDK_PATH:-}"
+if [[ -z "$IOS_SDK" && -d "$IOS_PLATFORM/Developer/SDKs" ]]; then
   IOS_SDK="$(find "$IOS_PLATFORM/Developer/SDKs" -maxdepth 1 -type d -name 'iPhoneOS*.sdk' | sort -V | tail -1 || true)"
 fi
-[[ -n "$IOS_SDK" ]] || die "iPhoneOS SDK not found under $IOS_PLATFORM/Developer/SDKs"
+[[ -d "$IOS_SDK" ]] || die "iPhoneOS SDK not found under $IOS_PLATFORM/Developer/SDKs"
 [[ -d "$DARWIN_TOOLCHAIN/usr/lib/swift/iphoneos" ]] || die "Darwin Swift iPhoneOS resource directory missing"
 
-SWIFTC="$(find_exec swiftc /opt/swift/usr/bin/swiftc "$(command -v swiftc 2>/dev/null || true)")"
-CLANG="$(find_exec clang /opt/swift/usr/bin/clang "$(command -v clang 2>/dev/null || true)")"
-CLANGXX="$(find_exec clang++ /opt/swift/usr/bin/clang++ "$(command -v clang++ 2>/dev/null || true)")"
-LLVM_AR="$(find_exec llvm-ar /opt/swift/usr/bin/llvm-ar "$(command -v llvm-ar 2>/dev/null || true)")"
-LLVM_RANLIB="$(find_exec llvm-ranlib /opt/swift/usr/bin/llvm-ranlib "$(command -v llvm-ranlib 2>/dev/null || true)")"
-LLVM_TBLGEN="$(find_exec llvm-tblgen /opt/swift/usr/bin/llvm-tblgen /data/data/com.termux/files/usr/bin/llvm-tblgen "$(command -v llvm-tblgen 2>/dev/null || true)")"
-CLANG_TBLGEN="$(find_exec clang-tblgen /opt/swift/usr/bin/clang-tblgen /data/data/com.termux/files/usr/bin/clang-tblgen "$(command -v clang-tblgen 2>/dev/null || true)")"
+SWIFTC="$(find_exec swiftc "${XTOOL_HOST_SWIFTC:-}" /opt/swift/usr/bin/swiftc "$(command -v swiftc 2>/dev/null || true)")"
+CLANG="$(find_exec clang "${XTOOL_HOST_CLANG:-}" /opt/swift/usr/bin/clang "$(command -v clang 2>/dev/null || true)")"
+CLANGXX="$(find_exec clang++ "${XTOOL_HOST_CLANGXX:-}" /opt/swift/usr/bin/clang++ "$(command -v clang++ 2>/dev/null || true)")"
+LLVM_AR="$(find_exec llvm-ar "${XTOOL_HOST_LLVM_AR:-}" /opt/swift/usr/bin/llvm-ar "$(command -v llvm-ar 2>/dev/null || true)")"
+LLVM_RANLIB="$(find_exec llvm-ranlib "${XTOOL_HOST_LLVM_RANLIB:-}" /opt/swift/usr/bin/llvm-ranlib "$(command -v llvm-ranlib 2>/dev/null || true)")"
+LLVM_TBLGEN="$(find_exec llvm-tblgen "${XTOOL_HOST_LLVM_TBLGEN:-}" /opt/swift/usr/bin/llvm-tblgen /data/data/com.termux/files/usr/bin/llvm-tblgen "$(command -v llvm-tblgen 2>/dev/null || true)")"
+CLANG_TBLGEN="$(find_exec clang-tblgen "${XTOOL_HOST_CLANG_TBLGEN:-}" /opt/swift/usr/bin/clang-tblgen /data/data/com.termux/files/usr/bin/clang-tblgen "$(command -v clang-tblgen 2>/dev/null || true)")"
 NINJA="$(find_exec ninja /usr/bin/ninja /data/data/com.termux/files/usr/bin/ninja "$(command -v ninja 2>/dev/null || true)")"
 CMAKE="$(find_exec cmake /usr/bin/cmake "$(command -v cmake 2>/dev/null || true)")"
 
@@ -82,6 +82,9 @@ clone_release() {
   local dest="$2"
   local label="$3"
   if [[ -d "$dest/.git" ]]; then
+    if [[ "$TAG" != swift-6.3.2-RELEASE ]]; then
+      [[ "$(git -C "$dest" rev-parse HEAD)" == "$(git -C "$dest" rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null)" ]] || die "$dest is not at $TAG; keep release work directories separate"
+    fi
     echo "$label source already present: $dest"
     return 0
   fi
@@ -199,6 +202,7 @@ configure_engine() {
     -DLLVM_EXTERNAL_CMARK_SOURCE_DIR="$SRC_ROOT/cmark" \
     -DLLVM_EXTERNAL_SWIFT_SOURCE_DIR="$SRC_ROOT/swift" \
     -DLLVM_EXTERNAL_XTOOLCOMPILER_SOURCE_DIR="$REPO_ROOT/CompilerEngine" \
+    -DXTOOL_COMPILER_ENGINE_VERSION="$TAG+clang+lld-macho+swiftmodules" \
     -DLLVM_TARGETS_TO_BUILD=AArch64 \
     -DLLVM_HOST_TRIPLE="$TARGET" \
     -DLLVM_DEFAULT_TARGET_TRIPLE="$TARGET" \

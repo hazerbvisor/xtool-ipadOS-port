@@ -1,0 +1,268 @@
+import Foundation
+
+enum MobileXcodeProject {
+    private typealias Record = [String: Any]
+    private static let rawResources: Set<String> = ["txt", "md", "json", "plist", "xml", "csv", "png", "jpg", "jpeg", "pdf", "svg", "ttf", "otf", "wav", "mp3", "m4a"]
+    private static let appleFrameworks = ["Foundation", "UIKit", "SwiftUI"]
+
+    static func candidates(in root: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles])) ?? [])
+            .filter { $0.pathExtension.lowercased() == "xcodeproj" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    static func manifest(in root: URL) throws -> MobileAppManifest {
+        let projects = candidates(in: root)
+        guard projects.count == 1, let project = projects.first else {
+            throw invalid(projects.isEmpty ? "No .xcodeproj at the selected folder root." : "More than one .xcodeproj in this folder; add an explicit xtool-mobile.json to choose a project.")
+        }
+        let pbx = try MobileProjectPaths.input(project.lastPathComponent + "/project.pbxproj", root: root)
+        let limit = 4 * 1024 * 1024
+        guard let size = try pbx.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= limit else {
+            throw invalid("project.pbxproj exceeds the 4 MiB import limit.")
+        }
+        let (top, objects): (Record, [String: Record])
+        do {
+            guard let parsed = try PropertyListSerialization.propertyList(from: Data(contentsOf: pbx), format: nil) as? Record,
+                  let graph = parsed["objects"] as? [String: Record] else { throw invalid("Missing object table.") }
+            (top, objects) = (parsed, graph)
+        } catch {
+            throw invalid("Could not read \(project.lastPathComponent)/project.pbxproj: \(error)")
+        }
+        func at(_ id: String) throws -> Record {
+            guard let row = objects[id] else { throw invalid("Missing Xcode record \(id).") }
+            return row
+        }
+        guard let rootID = top["rootObject"] as? String else { throw invalid("No Xcode project root.") }
+        let pbxRoot = try at(rootID)
+        guard pbxRoot["isa"] as? String == "PBXProject",
+              (pbxRoot["projectDirPath"] as? String ?? "").isEmpty,
+              (pbxRoot["projectRoot"] as? String ?? "").isEmpty else {
+            throw invalid("Only projects whose source root is the selected folder are supported.")
+        }
+        guard (pbxRoot["packageReferences"] as? [String] ?? []).isEmpty else {
+            throw invalid("Swift package dependencies need host preparation.")
+        }
+        guard let ids = pbxRoot["targets"] as? [String], ids.count == 1, let id = ids.first else {
+            throw invalid("This importer supports exactly one iOS application target.")
+        }
+        let target = try at(id)
+        guard target["isa"] as? String == "PBXNativeTarget",
+              target["productType"] as? String == "com.apple.product-type.application",
+              let targetName = target["name"] as? String else {
+            throw invalid("The sole target is not an iOS application.")
+        }
+        for key in ["dependencies", "buildRules", "packageProductDependencies"] {
+            guard (target[key] as? [String] ?? []).isEmpty else { throw invalid("Xcode target uses unsupported \(key).") }
+        }
+        try MobileAppManifest.validateName(targetName)
+        let s = try settings(project: pbxRoot, target: target, objects: objects)
+        guard let bundle = s["PRODUCT_BUNDLE_IDENTIFIER"], !hasVariable(bundle), !bundle.isEmpty else {
+            throw invalid("The target needs a literal PRODUCT_BUNDLE_IDENTIFIER.")
+        }
+        guard let deployment = s["IPHONEOS_DEPLOYMENT_TARGET"], !hasVariable(deployment) else {
+            throw invalid("Set an explicit iOS deployment target of 16.0 or newer.")
+        }
+        guard (s["SDKROOT"] ?? "iphoneos") == "iphoneos",
+              !((s["SUPPORTED_PLATFORMS"] ?? "iphoneos").contains("macosx")) else {
+            throw invalid("The target must use the iPhoneOS SDK; mixed macOS projects need an explicit manifest.")
+        }
+        let defaultInfoSettings: Set<String> = [
+            "INFOPLIST_KEY_UIApplicationSceneManifest_Generation", "INFOPLIST_KEY_UILaunchScreen_Generation",
+            "INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents", "INFOPLIST_KEY_UISupportedInterfaceOrientations",
+            "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone", "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad"
+        ]
+        for (key, value) in s where !value.isEmpty {
+            if (key.hasPrefix("INFOPLIST_KEY_") && !defaultInfoSettings.contains(key)) ||
+                key.contains("[") || key.hasPrefix("SWIFT_UPCOMING_FEATURE_") ||
+                key.hasPrefix("SWIFT_EXPERIMENTAL_FEATURE_") ||
+                ["INFOPLIST_FILE", "CODE_SIGN_ENTITLEMENTS", "OTHER_SWIFT_FLAGS", "OTHER_LDFLAGS",
+                 "HEADER_SEARCH_PATHS", "FRAMEWORK_SEARCH_PATHS", "LIBRARY_SEARCH_PATHS",
+                 "SWIFT_OBJC_BRIDGING_HEADER", "SWIFT_DEFAULT_ACTOR_ISOLATION",
+                 "EXCLUDED_SOURCE_FILE_NAMES", "INCLUDED_SOURCE_FILE_NAMES"].contains(key) {
+                throw invalid("Unsupported Xcode build setting: \(key). Use an explicit xtool-mobile.json.")
+            }
+        }
+
+        if s["GENERATE_INFOPLIST_FILE"] == "NO" {
+            throw invalid("A project with generated Info.plist disabled needs an explicit manifest.")
+        }
+
+        var parents: [String: String] = [:]
+        let groupTypes: Set<String> = ["PBXGroup", "PBXFileSystemSynchronizedRootGroup"]
+        for (parent, row) in objects where groupTypes.contains(row["isa"] as? String ?? "") {
+            for child in (row["children"] as? [String] ?? []) {
+                if let old = parents.updateValue(parent, forKey: child), old != parent {
+                    throw invalid("A file or group belongs to multiple Xcode groups.")
+                }
+            }
+        }
+        func projectPath(_ id: String) throws -> String {
+            var parts: [String] = []
+            var seen = Set<String>()
+            var next: String? = id
+            while let current = next {
+                guard seen.insert(current).inserted, seen.count <= 96 else { throw invalid("Cyclic or deeply nested Xcode groups.") }
+                let node = try at(current)
+                let tree = node["sourceTree"] as? String ?? "<group>"
+                guard tree == "<group>" || tree == "SOURCE_ROOT" else { throw invalid("Unsupported Xcode file reference root \(tree).") }
+                let path = node["path"] as? String ?? ""
+                guard !path.hasPrefix("/"), !path.contains("\\"), !hasVariable(path),
+                      !path.split(separator: "/").contains("..") else { throw invalid("Xcode file reference leaves the project: \(path).") }
+                if !path.isEmpty && path != "." { parts.append(path) }
+                next = tree == "<group>" ? parents[current] : nil
+            }
+            let path = parts.reversed().joined(separator: "/")
+            _ = try MobileProjectPaths.input(path, root: root)
+            return path
+        }
+        var sources = Set<String>()
+        var resources: [String: String] = [:]
+        var frameworks = Set(appleFrameworks)
+        func addFile(_ path: String, isSource: Bool) throws {
+            let url = try MobileProjectPaths.input(path, root: root)
+            let ext = url.pathExtension.lowercased()
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw invalid("Xcode folder or compiled resource \(path) needs host preparation.")
+            }
+            if isSource {
+                guard ext == "swift" else { throw invalid("Xcode source \(path) is not Swift. Use an explicit manifest for mixed-language targets.") }
+                sources.insert(path)
+            } else {
+                guard rawResources.contains(ext) else { throw invalid("Resource \(path) needs host preparation.") }
+                let key = url.lastPathComponent.lowercased()
+                guard resources[key] == nil || resources[key] == path else {
+                    throw invalid("Two Xcode resources would have the same bundle name: \(url.lastPathComponent).")
+                }
+                resources[key] = path
+            }
+        }
+        for phaseID in (target["buildPhases"] as? [String] ?? []) {
+            let phase = try at(phaseID)
+            let type = phase["isa"] as? String ?? "(unknown)"
+            guard ["PBXSourcesBuildPhase", "PBXResourcesBuildPhase", "PBXFrameworksBuildPhase"].contains(type) else {
+                throw invalid("Unsupported \(type). XTool will not execute Xcode build scripts.")
+            }
+            for member in (phase["files"] as? [String] ?? []) {
+                let file = try at(member)
+                guard (file["settings"] as? Record ?? [:]).isEmpty,
+                      let fileID = file["fileRef"] as? String else {
+                    throw invalid("Unsupported per-file Xcode settings or dependency reference.")
+                }
+                let ref = try at(fileID)
+                guard ref["isa"] as? String == "PBXFileReference" else {
+                    throw invalid("Unsupported Xcode resource or reference type \(ref["isa"] as? String ?? "unknown").")
+                }
+                if type == "PBXFrameworksBuildPhase" {
+                    let path = ref["path"] as? String ?? ""
+                    let prefix = "System/Library/Frameworks/"
+                    let name = String(path.dropFirst(prefix.count).dropLast(".framework".count))
+                    guard ref["sourceTree"] as? String == "SDKROOT", path.hasPrefix(prefix), path.hasSuffix(".framework") else {
+                        throw invalid("Non-SDK framework or library \(path) needs an explicit manifest.")
+                    }
+                    try MobileAppManifest.validateName(name)
+                    frameworks.insert(name)
+                } else {
+                    try addFile(try projectPath(fileID), isSource: type == "PBXSourcesBuildPhase")
+                }
+            }
+        }
+        let excludedDirectoryTypes: Set<String> = ["xcassets", "lproj", "xcframework", "framework", "bundle", "xcodeproj", "xcworkspace"]
+        for folderID in (target["fileSystemSynchronizedGroups"] as? [String] ?? []) {
+            let dir = try at(folderID)
+            guard dir["isa"] as? String == "PBXFileSystemSynchronizedRootGroup",
+                  (dir["exceptions"] as? [String] ?? []).isEmpty,
+                  (dir["explicitFileTypes"] as? Record ?? [:]).isEmpty,
+                  (dir["explicitFolders"] as? [String] ?? []).isEmpty else {
+                throw invalid("Synchronized folders with exceptions or explicit file types need an explicit manifest.")
+            }
+            let folder = try MobileProjectPaths.input(try projectPath(folderID), root: root)
+            let fm = FileManager.default
+            guard let walker = fm.enumerator(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                                             options: [.skipsHiddenFiles]) else { throw invalid("Cannot enumerate \(folder.lastPathComponent).") }
+            let base = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+            var count = 0
+            while let file = walker.nextObject() as? URL {
+                count += 1
+                guard count <= 4096 else { throw invalid("Synchronized Xcode folder has too many files.") }
+                let info = try file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard info.isSymbolicLink != true, file.path.hasPrefix(base) else { throw invalid("Synchronized folders must stay inside the project and cannot contain symlinks.") }
+                if info.isDirectory == true {
+                    guard !excludedDirectoryTypes.contains(file.pathExtension.lowercased()) else {
+                        throw invalid("\(file.lastPathComponent) needs Xcode resource preparation on a host.")
+                    }
+                    continue
+                }
+                try addFile(String(file.path.dropFirst(base.count)), isSource: file.pathExtension.lowercased() == "swift")
+            }
+        }
+        guard !sources.isEmpty else { throw invalid("The Xcode application has no Swift sources.") }
+        var swiftFlags: [String] = []
+        if let raw = s["SWIFT_VERSION"], !raw.isEmpty {
+            let modes = ["4": "4", "4.0": "4", "4.2": "4.2", "5": "5", "5.0": "5", "6": "6", "6.0": "6"]
+            guard let mode = modes[raw] else { throw invalid("Unsupported SWIFT_VERSION \(raw).") }
+            swiftFlags = ["-swift-version", mode]
+        }
+        for flag in (s["SWIFT_ACTIVE_COMPILATION_CONDITIONS"] ?? "").split(whereSeparator: \.isWhitespace) {
+            try MobileAppManifest.validateName(String(flag))
+            swiftFlags += ["-D", String(flag)]
+        }
+        let manifest = MobileAppManifest(name: targetName, bundleIdentifier: bundle,
+            deploymentTarget: deployment.contains(".") ? deployment : deployment + ".0",
+            executableTarget: targetName,
+            targets: [.init(name: targetName, sources: sources.sorted(), swiftFlags: swiftFlags.isEmpty ? nil : swiftFlags)],
+            resources: resources.keys.sorted().compactMap { key in
+                resources[key].map { .init(path: $0, destination: URL(fileURLWithPath: $0).lastPathComponent) }
+            },
+            frameworks: frameworks.sorted(),
+            shortVersion: try literalVersion(s["MARKETING_VERSION"], name: "MARKETING_VERSION"),
+            buildVersion: try literalVersion(s["CURRENT_PROJECT_VERSION"], name: "CURRENT_PROJECT_VERSION"))
+        _ = try manifest.allOrderedTargets()
+        return manifest
+    }
+
+    private static func settings(project: Record, target: Record, objects: [String: Record]) throws -> [String: String] {
+        func configs(_ o: Record) throws -> [Record] {
+            guard let id = o["buildConfigurationList"] as? String,
+                  let list = objects[id], let ids = list["buildConfigurations"] as? [String] else { throw invalid("Missing Xcode build configurations.") }
+            return try ids.map {
+                guard let cfg = objects[$0] else { throw invalid("Missing configuration record.") }
+                return cfg
+            }
+        }
+        let targetConfigs = try configs(target)
+        guard let selected = targetConfigs.first(where: { $0["name"] as? String == "Release" }) ?? targetConfigs.first,
+              let name = selected["name"] as? String,
+              let projectConfig = try configs(project).first(where: { $0["name"] as? String == name }) else {
+            throw invalid("No matching project and target build configurations.")
+        }
+        var result: [String: String] = [:]
+        for config in [projectConfig, selected] {
+            guard config["baseConfigurationReference"] == nil, config["baseConfigurationReferenceAnchor"] == nil else {
+                throw invalid("External .xcconfig files are not supported by the first importer.")
+            }
+            for (key, value) in (config["buildSettings"] as? Record ?? [:]) {
+                if let str = value as? String {
+                    result[key] = str.replacingOccurrences(of: "$(inherited)", with: result[key] ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if let list = value as? [String] {
+                    result[key] = list.joined(separator: " ").replacingOccurrences(of: "$(inherited)", with: result[key] ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if let number = value as? NSNumber {
+                    result[key] = number.stringValue
+                }
+            }
+        }
+        return result
+    }
+    private static func literalVersion(_ value: String?, name: String) throws -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        guard value.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ UInt($0) != nil }) else {
+            throw invalid("Expected a literal numeric \(name).")
+        }
+        return value
+    }
+    private static func hasVariable(_ value: String) -> Bool { value.contains("$(") || value.contains("${") }
+    private static func invalid(_ message: String) -> MobileProjectBuildError { .invalid(message) }
+}

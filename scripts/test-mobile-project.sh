@@ -11,6 +11,7 @@ cd "$ROOT"
   Sources/XToolMobileCore/MobileSwiftSDKConfiguration.swift \
   Sources/XToolMobileCore/MobileBinaryFrameworkResolver.swift \
   Sources/XToolMobileCore/MobileAppProject.swift \
+  Sources/XToolMobileCore/MobileXcodeProject.swift \
   Sources/XToolMobileCore/MobileAppStarter.swift \
   Sources/XToolMobileCore/MobileAppExtensionBuilder.swift \
   Sources/XToolMobileCore/MobileProjectBuilder.swift \
@@ -19,6 +20,14 @@ cd "$ROOT"
   Sources/XToolMobileCore/MobileModuleCache.swift \
   Sources/XToolMobileCore/MobileWorkspaceTools.swift \
   Sources/XToolMobileCore/MobileIPAPackager.swift \
+  Tests/MobileProjectTests/XcodeImportChecks.swift \
+  Tests/MobileProjectTests/SDKSelectionChecks.swift \
+  Sources/XToolMobileCore/MobileBuildCheck.swift \
+  Sources/XToolMobileCore/MobileNativeArtifact.swift \
+  Sources/XToolMobileCore/MobileSDKFrameworkProbe.swift \
+  Tests/MobileProjectTests/SDKFrameworkProbeChecks.swift \
+  Tests/MobileProjectTests/BuildDiscoveryChecks.swift \
+  Tests/MobileProjectTests/NativeArtifactChecks.swift \
   Tests/MobileProjectTests/ProjectPipelineChecks.swift
 "$TEST_WORK/project-checks"
 python3 -m unittest discover -s Tests/MobileProjectTests -p 'test_*.py'

@@ -43,11 +43,34 @@ private final class RecordingCompiler: MobileProjectCompiler, @unchecked Sendabl
     }
 }
 
+private final class CancelDuringPackaging: @unchecked Sendable {
+    private let lock = NSLock()
+    private var packaging = false
+    private var checks = 0
+
+    func receive(_ line: String) {
+        if line == "Packaging unsigned IPA" {
+            lock.lock(); defer { lock.unlock() }
+            packaging = true
+        }
+    }
+
+    func isCancelled() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if packaging { checks += 1 }
+        return packaging && checks == 2
+    }
+}
+
 @main struct ProjectPipelineChecks {
     static func main() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("xtool-project-tests-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
+        try SDKSelectionChecks.run(in: root.appendingPathComponent("SDK-Selection"))
+        try BuildDiscoveryChecks.run(in: root.appendingPathComponent("BuildDiscovery"))
+        try NativeArtifactChecks.run(in: root.appendingPathComponent("NativeArtifacts"))
+        try SDKFrameworkProbeChecks.run(in: root.appendingPathComponent("FrameworkProbes"))
         try workspaceChecks(in: root.appendingPathComponent("WorkspaceChecks"))
         let project = try MobileAppStarter.create(in: root)
         let toolchain = PreparedToolchain(root: root.appendingPathComponent("SDKFixture"))
@@ -60,6 +83,17 @@ private final class RecordingCompiler: MobileProjectCompiler, @unchecked Sendabl
             return url
         }
         let runtime = try runtimeArchive("usr/lib/swift/clang/lib/darwin/libclang_rt.ios.a")
+        let imported = try XcodeImportChecks.run(root: root.appendingPathComponent("Xcode-Import", isDirectory: true))
+        let xcodeEngine = RecordingCompiler()
+        let xcodeOutput = try MobileProjectBuilder.build(project: imported, toolchain: toolchain, engine: xcodeEngine,
+            outputDirectory: root.appendingPathComponent("XcodeBuild"))
+        let xcodeIPA = try Data(contentsOf: xcodeOutput.ipaURL)
+        try require(xcodeEngine.modules == ["Hello"], "Xcode app flows through existing compiler boundary")
+        try require(xcodeIPA.range(of: Data("Payload/Hello.app/message.json".utf8)) != nil, "Xcode resource in IPA")
+        try require(xcodeIPA.range(of: Data("org.example.hello".utf8)) != nil, "Xcode bundle identifier in IPA")
+        try require(!fm.fileExists(atPath: imported.root.appendingPathComponent(MobileAppManifest.filename).path),
+                    "building an imported Xcode project does not write a manifest into it")
+
         let engine = RecordingCompiler()
         let output = try MobileProjectBuilder.build(project: project, toolchain: toolchain, engine: engine,
             outputDirectory: root.appendingPathComponent("Success"))
@@ -83,6 +117,20 @@ private final class RecordingCompiler: MobileProjectCompiler, @unchecked Sendabl
         try require(recoveredSuccess != nil && recoveredSuccess?.wasInterrupted == false, "completed build is not reported as interrupted")
         let successReport = try String(contentsOf: recoveredSuccess!.reportURL, encoding: .utf8)
         try require(successReport.contains("===== Targets/HelloApp/swift.stderr ====="), "recover native diagnostics from new target layout")
+
+        let packagingCancel = CancelDuringPackaging()
+        let cancelledBuilds = root.appendingPathComponent("CancelledDuringPackaging")
+        do {
+            _ = try MobileProjectBuilder.build(project: project, toolchain: toolchain, engine: RecordingCompiler(),
+                outputDirectory: cancelledBuilds, log: packagingCancel.receive, isCancelled: packagingCancel.isCancelled)
+            throw MobileProjectBuildError.invalid("Cancellation during packaging was reported as success.")
+        } catch is CancellationError {
+            let files = FileManager.default.enumerator(atPath: cancelledBuilds.path)
+            try require(!(files?.allObjects.compactMap { $0 as? String }.contains { $0.hasSuffix(".ipa") } ?? false),
+                        "cancelled packaging publishes neither a final IPA nor a staged IPA")
+            let report = try MobileBuildLogRecovery.latest(in: cancelledBuilds)
+            try require(report != nil && report?.wasInterrupted == false, "cancelled packaging leaves a completed cancellation log")
+        }
 
         let obstructedEngine = RecordingCompiler()
         obstructedEngine.obstructLinkOutput = true

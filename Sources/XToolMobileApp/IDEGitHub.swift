@@ -51,6 +51,7 @@ final class IDEGitHubClient: ObservableObject {
     @Published var lastError = ""
     @Published var credentialWarning = ""
     @Published var busy = false
+    @Published var repositoryPreview = ""
     @Published var userCode = ""
     @Published var verificationURL: URL?
     @Published var account = ""
@@ -62,6 +63,8 @@ final class IDEGitHubClient: ObservableObject {
     struct Baseline: Codable, Hashable {
         let sha: String
         let hash: String
+        // Missing on snapshots written before executable-bit tracking.
+        let mode: String?
     }
 
     struct Checkout: Codable, Hashable {
@@ -267,9 +270,15 @@ final class IDEGitHubClient: ObservableObject {
         }
     }
 
-    /// Snapshot-based GitHub sync. Pulls keep local-only files and reject
-    /// conflicts when a remotely changed path has also changed locally.
-    func synchronize(repository input: String, branch requestedBranch: String, root: URL) async throws {
+    private struct RepositoryTree {
+        let repository: String
+        let prefix: String
+        let branch: String
+        let commit: String
+        let entries: [[String: Any]]
+    }
+
+    private func repositoryTree(_ input: String, branch requestedBranch: String) async throws -> RepositoryTree {
         var repository = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if repository.hasPrefix("https://github.com/") {
             repository = String(repository.dropFirst("https://github.com/".count))
@@ -304,14 +313,70 @@ final class IDEGitHubClient: ObservableObject {
               let treeEntries = response["tree"] as? [[String: Any]] else {
             throw MobileProjectBuildError.invalid("Repository tree is too large for snapshot import")
         }
-        let entries = treeEntries.filter { $0["type"] as? String != "tree" }
+        return RepositoryTree(repository: repository, prefix: prefix, branch: branch, commit: commitSHA,
+                              entries: treeEntries.filter { $0["type"] as? String != "tree" })
+    }
+
+    func inspect(repository: String, branch: String) {
+        guard !busy else { return }
+        busy = true
+        lastError = ""
+        repositoryPreview = ""
+        status = "Inspecting repository filenames…"
+        operation = Task {
+            defer { busy = false }
+            do {
+                let tree = try await repositoryTree(repository, branch: branch)
+                try Task.checkCancellation()
+                let paths = tree.entries.compactMap { $0["path"] as? String }
+                let recognized = paths.filter {
+                    $0 == "Cargo.toml" || $0 == "Package.swift" ||
+                    $0 == "go.mod" || $0 == "build.zig" || $0 == "pubspec.yaml" ||
+                    $0 == "package.json" || $0 == "xtool-mobile.json" ||
+                    $0.hasSuffix(".xcodeproj/project.pbxproj")
+                }
+                let hints = recognized.prefix(5).joined(separator: ", ")
+                let nonregular = tree.entries.filter { !["100644", "100755"].contains($0["mode"] as? String ?? "") }.count
+                let total = tree.entries.reduce(0) { sum, entry in
+                    let size = entry["size"] as? Int ?? 0
+                    return sum + (size <= 20_000_000 ? max(0, size) : 0)
+                }
+                var notes = [
+                    "\(tree.repository) · \(tree.branch) · \(tree.entries.count) entries",
+                    hints.isEmpty ? "No recognized build file in this tree." : "Build files: \(hints)."
+                ]
+                if tree.entries.count > 2000 || total > 200_000_000 || nonregular > 0 {
+                    notes.append("This tree exceeds the snapshot import limits or contains symlinks/submodules. Use a host checkout.")
+                }
+                if paths.contains(where: { $0.hasPrefix(".github/workflows/") }) ||
+                    paths.contains("codemagic.yaml") { notes.append("CI configuration found. No build has been started.") }
+                repositoryPreview = notes.joined(separator: "\n")
+                status = "Repository inspected; no source files downloaded."
+            } catch is CancellationError {
+                status = "Repository inspection cancelled."
+            } catch {
+                lastError = String(describing: error)
+                status = "Repository inspection failed"
+            }
+        }
+    }
+
+    /// Snapshot-based GitHub sync. Pulls keep local-only files and reject
+    /// conflicts when a remotely changed path has also changed locally.
+    func synchronize(repository input: String, branch requestedBranch: String, root: URL) async throws {
+        let snapshot = try await repositoryTree(input, branch: requestedBranch)
+        let repository = snapshot.repository, prefix = snapshot.prefix, branch = snapshot.branch
+        let commitSHA = snapshot.commit, entries = snapshot.entries
         let oversizedPaths = Set(
             entries.compactMap { entry -> String? in
                 guard (entry["size"] as? Int ?? 0) > 20_000_000 else { return nil }
                 return entry["path"] as? String
             }
         )
-        let totalBytes = entries.reduce(0) { $0 + ($1["size"] as? Int ?? 0) }
+        let totalBytes = entries.reduce(0) { total, entry in
+            let size = entry["size"] as? Int ?? 0
+            return total + (size <= 20_000_000 ? max(0, size) : 0)
+        }
         guard entries.count <= 2000,
               totalBytes <= 200_000_000,
               entries.allSatisfy({ ["100644", "100755"].contains($0["mode"] as? String ?? "") }) else {
@@ -347,7 +412,11 @@ final class IDEGitHubClient: ObservableObject {
             // repository backups/artifacts local without forcing GitHub's base64 blob API
             // through the iPad process. Existing local copies are preserved.
             .filter { !oversizedPaths.contains($0) }
-            .filter { remote[$0]?.sha != baseline[$0]?.sha }
+            .filter { path in
+                let old = baseline[path]
+                return remote[path]?.sha != old?.sha ||
+                    (old?.mode != nil && remote[path]?.mode != old?.mode)
+            }
             .sorted()
         let fm = FileManager.default
 
@@ -356,8 +425,17 @@ final class IDEGitHubClient: ObservableObject {
             return fm.fileExists(atPath: url.path) ? Self.hash(try Data(contentsOf: url)) : nil
         }
 
+        func matchesBaseline(_ path: String) throws -> Bool {
+            guard try currentHash(path) == baseline[path]?.hash else { return false }
+            guard let mode = baseline[path]?.mode else { return true }
+            let url = try MobileWorkspaceTools.destination(path, in: root)
+            let permissions = try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
+            guard let permissions else { return false }
+            return ((permissions.intValue & 0o100) != 0 ? "100755" : "100644") == mode
+        }
+
         for path in changed {
-            guard try currentHash(path) == baseline[path]?.hash else {
+            guard try matchesBaseline(path) else {
                 throw MobileProjectBuildError.invalid(
                     "Pull conflict: \(path). Local changes were preserved. Resolve it or import a fresh snapshot."
                 )
@@ -386,11 +464,11 @@ final class IDEGitHubClient: ObservableObject {
             let staged = try MobileWorkspaceTools.destination(path, in: stage)
             try fm.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: staged)
-            next[path] = Baseline(sha: entry.sha, hash: Self.hash(data))
+            next[path] = Baseline(sha: entry.sha, hash: Self.hash(data), mode: entry.mode)
         }
 
         for path in changed {
-            guard try currentHash(path) == baseline[path]?.hash else {
+            guard try matchesBaseline(path) else {
                 throw MobileProjectBuildError.invalid("File changed while downloading: \(path)")
             }
         }
@@ -427,7 +505,11 @@ final class IDEGitHubClient: ObservableObject {
                 let saved = backup.appendingPathComponent(path)
                 if fm.fileExists(atPath: saved.path) {
                     try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? Data(contentsOf: saved).write(to: target, options: .atomic)
+                    if let attributes = try? fm.attributesOfItem(atPath: saved.path),
+                       let permissions = attributes[.posixPermissions],
+                       (try? Data(contentsOf: saved).write(to: target, options: .atomic)) != nil {
+                        try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: target.path)
+                    }
                 } else {
                     try? fm.removeItem(at: target)
                 }
@@ -559,6 +641,19 @@ struct IDEGitHubView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button {
+                client.inspect(repository: repository, branch: branch)
+            } label: {
+                Label("Inspect build files", systemImage: "doc.text.magnifyingglass")
+            }
+            .disabled(client.busy || repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if !client.repositoryPreview.isEmpty {
+                Text(client.repositoryPreview)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            Button {
                 importRepository()
             } label: {
                 Label("Import repository", systemImage: "arrow.down.circle.fill")
@@ -577,7 +672,7 @@ struct IDEGitHubView: View {
                 Button("Connect an account for private repositories") { tab = "Account" }
             }
         } footer: {
-            Text("Source files are downloaded to Projects. Buildable projects need xtool-mobile.json; dependencies may need host preparation.")
+            Text("Source files are downloaded to Projects. Build Check explains whether this project can build on iPad or needs a host.")
         }
 
         if let root = projectRoot, let checkout = IDEGitHubClient.checkout(in: root) {

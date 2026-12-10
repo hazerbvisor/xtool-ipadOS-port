@@ -14,6 +14,7 @@ struct IDECodeEditor: UIViewRepresentable {
     var command: IDEEditorCommand? = nil
     var symbols: [String] = []
     var diagnostics: [MobileSourceDiagnostic] = []
+    var editable = true
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -23,6 +24,7 @@ struct IDECodeEditor: UIViewRepresentable {
         let view = EditorContainerView()
         view.textView.delegate = context.coordinator
         view.textView.text = text
+        view.textView.isEditable = editable
         view.textView.keyboardDismissMode = .interactive
         view.textView.autocorrectionType = .no
         view.textView.autocapitalizationType = .none
@@ -54,6 +56,7 @@ struct IDECodeEditor: UIViewRepresentable {
 
     func updateUIView(_ uiView: EditorContainerView, context: Context) {
         context.coordinator.parent = self
+        uiView.textView.isEditable = editable
         if uiView.textView.text != text {
             uiView.textView.text = text
             context.coordinator.applyHighlighting(to: uiView.textView, preservingSelection: false)
@@ -83,7 +86,7 @@ struct IDECodeEditor: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            guard !isApplyingHighlighting else { return }
+            guard parent.editable, !isApplyingHighlighting else { return }
             parent.text = textView.text
             applyHighlighting(to: textView, preservingSelection: true)
             updateLineNumbers()
@@ -112,7 +115,7 @@ struct IDECodeEditor: UIViewRepresentable {
                 guard range.location != NSNotFound else { return }
                 view.selectedRange = range
             case .replace(let query, let replacement, let all):
-                guard !query.isEmpty else { return }
+                guard parent.editable, !query.isEmpty else { return }
                 if all {
                     let updated = text.replacingOccurrences(of: query, with: replacement, options: .caseInsensitive, range: NSRange(location: 0, length: text.length))
                     view.selectedRange = NSRange(location: 0, length: text.length)
@@ -128,7 +131,7 @@ struct IDECodeEditor: UIViewRepresentable {
         }
 
         func updateCompletions() {
-            guard let view = container?.textView else { return }
+            guard parent.editable, let view = container?.textView else { return }
             let text = (view.text ?? "") as NSString
             let caret = min(view.selectedRange.location, text.length)
             let prefixText = text.substring(with: NSRange(location: max(0, caret - 100), length: min(100, caret)))

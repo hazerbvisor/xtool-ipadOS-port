@@ -1,0 +1,34 @@
+name: XTool Mobile 2.0 checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mobile-source:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/configure-xcode
+      - name: Verify mobile pipeline fixtures
+        run: |
+          bash scripts/test-mobile-project.sh
+          bash scripts/test-mobile-swift-6.4-preflight.sh
+      - name: Type-check and build iOS app sources
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -scheme XToolMobileApp \
+            -destination 'generic/platform=iOS' \
+            -skipMacroValidation -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee mobile-2-ios.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mobile-2-ios-build-log
+          path: mobile-2-ios.log
+          if-no-files-found: ignore

@@ -26,7 +26,7 @@ This repository is no longer just the upstream desktop xtool project. Its main f
 | Arbitrary `Package.swift` evaluation and dependency fetching | **Not yet available on-device** |
 | SwiftPM plugins / macro executables | **Not yet available on-device** |
 | Rebuilding Swift/LLVM itself on iPad | **Not supported** |
-| Full Xcode project compatibility | **Not supported** |
+| Xcode projects | Experimental: single-target Swift iOS apps; no full Xcode compatibility |
 
 ## What XTool Mobile actually does
 
@@ -108,6 +108,14 @@ The mobile format also supports project-relative header search paths, Clang modu
 
 Swift targets emit a module and object file. Native `.c`, `.m`, `.mm`, `.cc`, `.cpp`, and `.cxx` files are compiled as separate objects. Dependency objects are then linked into the final application.
 
+## Simple Xcode projects
+
+Open the folder containing exactly one `.xcodeproj` (from Files or GitHub). **Build Check** reports whether its importable target can build on iPad. For this first milestone, XTool reads one Swift iOS application target, preferring Release, and translates its sources, basic resources, system frameworks and bundle settings into an in-memory mobile manifest. It does not create an `xtool-mobile.json`, modify the Xcode project, or run build scripts. An existing `xtool-mobile.json` continues to take precedence.
+
+Supported inputs include explicit Swift file references, simple synchronized source folders, plain resources such as JSON, and literal bundle/deployment settings for iOS 16 or later. XTool reports blockers such as extra targets, script phases, packages, custom build flags, asset catalogs, storyboards and external configuration files. Use an explicit manifest or prepare the project on a Mac when one of those is required. Go, Cargo, Gradle, Zig, Dart/Flutter and JavaScript project markers are detected for editing and preflight only; no new host-build service starts from the app.
+
+**Build Check** checks the project configuration, not the installed SDK or the result of compiling the source. You still need a prepared iOS SDK, the existing engine, and a separate signing step for generated IPAs.
+
 ## SwiftPM projects
 
 XTool Mobile does **not** currently evaluate arbitrary `Package.swift` files, download dependency graphs, execute build-tool plugins, or run macro executables on-device.
@@ -143,6 +151,14 @@ The assistant also does **not** embed Codex inside the iPad app. It speaks the C
 
 See [`docs/mobile-ide-features.md`](docs/mobile-ide-features.md) for connection setup, security boundaries, GitHub behavior, and UI limits.
 
+## XTool Mobile 2.0 development
+
+- **Build Check** scans the root and supported nested application folders without running repository scripts. Choose a build target in the navigator without changing the editable GitHub checkout. Host and script entries are reported as such, not treated as IPA projects.
+- **Workspace Tools → SDK** lists public framework names. Run an opt-in probe to check Swift import and Mach-O linkage separately. A pass does not establish that the framework's capabilities or entitlements will work in an installed app.
+- **Mixed languages:** Swift and Clang remain the local build backends. Add prebuilt Rust, Zig, or other validated iOS libraries and objects using the [native artifact format](docs/MOBILE-NATIVE-ARTIFACTS.md). This does not run Rust or Zig compilers on iPad.
+- **Compiler update:** The opt-in [Swift 6.4.3 / iPhoneOS 27.2 lane](CompilerEngine/SWIFT-6.4.md) uses a separate engine, runtime, and output. A prepared Xcode 27.2 SDK bundle is required. Do not replace a working compiler IPA until the replacement has been built, signed and tested.
+- **Verification:** The manual **XTool Mobile 2.0 checks** workflow runs the fixture suite and compiles the app sources using the existing Mac workflow toolchain. It does not publish, sign or verify an IPA on a device.
+
 ## Compiler engine
 
 The native compiler engine lives under [`CompilerEngine/`](CompilerEngine/).
@@ -170,6 +186,13 @@ More compiler-engine details are in [`CompilerEngine/README.md`](CompilerEngine/
 The mobile compiler requires a prepared Darwin/iPhoneOS SDK and Swift runtime layout. `XToolMobileCore` contains the SDK/runtime configuration, validation, import/extraction, and path relocation logic needed by the on-device compiler.
 
 The project intentionally treats SDK/runtime preparation separately from compiling user source. An installed compiler engine and prepared mobile runtime can be reused between normal XTool Mobile rebuilds.
+
+### Managing SDK versions
+
+Open **Workspace Tools → SDK** to import an Apple Xcode `.xip` and review installed SDKs. New versions are staged and installed alongside the previous SDK. XTool does not overwrite same-version SDKs or change the active SDK just because an import completed. **Use SDK** checks the SDK structure and the presence of a prebuilt Swift standard-library module for that SDK version. Switch back to the previous compatible version from the same list.
+
+Builds using the managed runtime use the selected SDK even if the bundled Swift SDK metadata still refers to the original version. The SDK list also shows public framework names present in the selected SDK. This inventory is not proof of compile, link, entitlement, or runtime support. Importing SDK files does not install a new Swift compiler, and compiler updates still require a newly built and signed XTool Mobile app.
+
 
 ## Experimental Windows backend
 

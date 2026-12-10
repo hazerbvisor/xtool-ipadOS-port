@@ -21,6 +21,9 @@ enum MobileAppExtensionBuilder {
     ) throws -> [MobileIPAFile] {
         let fm = FileManager.default
         let targets = try manifest.orderedTargets(for: appExtension.executableTarget)
+        let nativeArtifacts = try MobileNativeArtifacts.resolve(
+            appExtension.nativeArtifacts, root: project.root, deploymentTarget: manifest.deploymentTarget
+        )
         let extensionRoot = work.appendingPathComponent("AppExtensions/\(appExtension.name)", isDirectory: true)
         let targetRoot = extensionRoot.appendingPathComponent("Targets", isDirectory: true)
         let modules = extensionRoot.appendingPathComponent("Modules", isDirectory: true)
@@ -71,60 +74,24 @@ enum MobileAppExtensionBuilder {
                 .flatMap { try MobileProjectPaths.files($0, root: project.root) }
                 .filter { seen.insert($0).inserted }
             let swiftSources = sources.filter { $0.pathExtension == "swift" }
-            let nativeSources = sources.filter {
-                ["c", "m", "mm", "cpp", "cc", "cxx"].contains($0.pathExtension)
-            }
+            let nativeSources = sources.compactMap(MobileClangProjectSource.init)
             guard !swiftSources.isEmpty || !nativeSources.isEmpty || target.moduleMap != nil else {
                 throw MobileProjectBuildError.invalid("Target \(target.name) has no compilable sources")
             }
 
             let headers = try (target.headerSearchPaths ?? []).map(input)
-            for (index, source) in nativeSources.enumerated() {
+            for (index, nativeSource) in nativeSources.enumerated() {
                 try checkCancellation()
                 guard engine.supportsClangFrontend else {
                     throw MobileProjectBuildError.invalid("Clang frontend is unavailable")
                 }
                 let object = targetWork.appendingPathComponent("native-\(index).o")
-                let ext = source.pathExtension
-                let language = [
-                    "m": "objective-c",
-                    "mm": "objective-c++",
-                    "cpp": "c++",
-                    "cc": "c++",
-                    "cxx": "c++",
-                ][ext] ?? "c"
-                var args = [
-                    "-triple", targetTriple,
-                    "-emit-obj",
-                    "-x", language,
-                    "-isysroot", sdk.sdkURL.path,
-                    "-mrelocation-model", "pic",
-                    "-pic-level", "2",
-                    "-fblocks",
-                    "-O0",
-                ]
-                if let clang = sdk.clangBuiltinHeaders {
-                    args += [
-                        "-resource-dir", clang.deletingLastPathComponent().path,
-                        "-internal-isystem", clang.path,
-                    ]
-                }
-                args += [
-                    "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include").path,
-                    "-iframework", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path,
-                ]
-                if language.contains("++") {
-                    args += [
-                        "-std=c++17", "-fcxx-exceptions", "-fexceptions",
-                        "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include/c++/v1").path,
-                    ]
-                }
-                if language.hasPrefix("objective-c") {
-                    args += ["-fobjc-runtime=ios-\(manifest.deploymentTarget)", "-fobjc-arc"]
-                }
+                var args = nativeSource.frontendArguments(
+                    triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk
+                )
                 for header in headers { args += ["-I", header.path] }
                 args += (target.cFlags ?? []).map(expand)
-                args += [source.path, "-o", object.path]
+                args += [nativeSource.url.path, "-o", object.path]
                 try checked(
                     engine.runClangFrontend(
                         arguments: args,
@@ -228,6 +195,7 @@ enum MobileAppExtensionBuilder {
         link += ["-F", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path]
         for path in appExtension.librarySearchPaths ?? [] { link += ["-L", try input(path).path] }
         link += objects.map(\.path)
+        link += nativeArtifacts.map(\.path)
         for path in appExtension.linkFiles ?? [] { link.append(try input(path).path) }
         link.append(compilerRuntime.path)
         link += ["-lSystem", "-lobjc", "-lc++"]

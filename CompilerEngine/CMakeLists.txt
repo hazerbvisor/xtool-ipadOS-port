@@ -63,7 +63,6 @@ set(XTOOL_COMPILER_ENGINE_VERSION
   "swift-6.3.2-RELEASE+clang+lld-macho+swiftmodules"
   CACHE STRING
   "Version string reported by the embedded XTool compiler engine"
-  FORCE
 )
 target_compile_definitions(XToolCompilerEngine PRIVATE
   XTOOL_COMPILER_ENGINE_VERSION="${XTOOL_COMPILER_ENGINE_VERSION}"

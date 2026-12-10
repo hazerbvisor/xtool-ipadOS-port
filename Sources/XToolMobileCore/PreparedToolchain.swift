@@ -11,8 +11,13 @@ public struct PreparedToolchain: Sendable, Hashable {
     /// Keep this in sync with scripts/prepare-mobile-runtime.sh and the one-shot
     /// runtime cache stamp. Bundled-runtime discovery uses it to avoid silently
     /// reusing an older extracted SDK/runtime after an app update.
-    public static let expectedBundledRuntimeRevision =
-        "swift-sdk-v7-validated-swift-shims"
+    #if XTOOL_SWIFT_643_RUNTIME
+    public static let expectedBundledRuntimeRevision = "swift-sdk-v8-swift643-ios272"
+    public static let bundledRuntimeDirectoryName = "XToolMobileRuntime-swift643"
+    #else
+    public static let expectedBundledRuntimeRevision = "swift-sdk-v7-validated-swift-shims"
+    public static let bundledRuntimeDirectoryName = "XToolMobileRuntime"
+    #endif
 
     public let root: URL
 
@@ -61,8 +66,8 @@ public struct PreparedToolchain: Sendable, Hashable {
         root.appendingPathComponent("XToolPreferredSDK.txt")
     }
 
-    private var isXToolBundledRuntimeRoot: Bool {
-        root.lastPathComponent == "XToolMobileRuntime"
+    var isXToolBundledRuntimeRoot: Bool {
+        root.lastPathComponent == Self.bundledRuntimeDirectoryName
     }
 
     public func runtimeRevision(fileManager: FileManager = .default) -> String? {
@@ -114,7 +119,7 @@ public struct PreparedToolchain: Sendable, Hashable {
     /// artifact bundle provides the iPhoneOS target SDK/runtime data.
     ///
     /// External SDK folders remain revision-agnostic. XTool's own extracted
-    /// Application Support runtime always uses the fixed `XToolMobileRuntime`
+    /// Application Support runtime always uses a fixed, profile-specific
     /// directory name, so require both the current revision and the generated
     /// upstream Swift stdlib module. This makes discovery reject an old,
     /// truncated, or partially extracted runtime before SwiftDriver planning.
@@ -224,6 +229,119 @@ public struct PreparedToolchain: Sendable, Hashable {
         }
     }
 
+    public struct InstalledSDK: Sendable, Hashable, Identifiable {
+        public let name: String
+        public let isActive: Bool
+        public let blocker: String?
+        public var id: String { name }
+    }
+
+    private var sdkDirectory: URL {
+        iPhoneOSPlatform.appendingPathComponent("Developer/SDKs", isDirectory: true)
+    }
+
+    /// Reports what the bundled engine can attempt to use, without changing
+    /// selection. A compatible row has passed disk checks, not a live compile.
+    public func installedSDKs(fileManager: FileManager = .default) throws -> [InstalledSDK] {
+        let activeName = try? iPhoneOSSDK(fileManager: fileManager).lastPathComponent
+        let urls = try fileManager.contentsOfDirectory(at: sdkDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+        return urls.filter {
+            $0.lastPathComponent.hasPrefix("iPhoneOS") && $0.pathExtension == "sdk" &&
+                ((try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true ||
+                 (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true)
+        }.sorted {
+            compareSDKNames($0.lastPathComponent, $1.lastPathComponent) == .orderedDescending
+        }.map { url in
+            InstalledSDK(name: url.lastPathComponent, isActive: url.lastPathComponent == activeName,
+                blocker: activationBlocker(for: url, fileManager: fileManager))
+        }
+    }
+
+    /// Keeps installed SDKs side by side. The only write is the existing atomic
+    /// selection marker, after validating the requested SDK.
+    public func activateInstalledSDK(named name: String, fileManager: FileManager = .default) throws {
+        let candidate = sdkDirectory.appendingPathComponent(name, isDirectory: true)
+        guard !name.contains("/"), !name.contains("\\"),
+              name == candidate.lastPathComponent, name.hasPrefix("iPhoneOS"), name.hasSuffix(".sdk") else {
+            throw MobileBuildBackendError.toolchainInvalid("Invalid SDK name: \(name)")
+        }
+        if let blocker = activationBlocker(for: candidate, fileManager: fileManager) {
+            throw MobileBuildBackendError.toolchainInvalid(blocker)
+        }
+        try setPreferrediPhoneOSSDK(named: name, fileManager: fileManager)
+    }
+
+    /// Lists directories from the public SDK frameworks tree, never
+    /// PrivateFrameworks. This is discovery, not an import/link test.
+    public func publicFrameworks(in sdkName: String, fileManager: FileManager = .default) throws -> [String] {
+        guard !sdkName.contains("/"), !sdkName.contains("\\"),
+              sdkName.hasPrefix("iPhoneOS"), sdkName.hasSuffix(".sdk") else {
+            throw MobileBuildBackendError.toolchainInvalid("Invalid SDK name: \(sdkName)")
+        }
+        let candidate = sdkDirectory.appendingPathComponent(sdkName, isDirectory: true)
+        try validateSDKLocation(candidate, fileManager: fileManager)
+        let directory = candidate.appendingPathComponent("System/Library/Frameworks", isDirectory: true)
+        let contained = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let base = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        guard contained.hasPrefix(base + "/") else {
+            throw MobileBuildBackendError.toolchainInvalid("Public frameworks directory is outside the SDK.")
+        }
+        let frameworks = try fileManager.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+        return frameworks.filter {
+            $0.pathExtension == "framework" &&
+            $0.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(contained + "/") &&
+            (try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }.map { $0.deletingPathExtension().lastPathComponent }.sorted()
+    }
+
+    private func validateSDKLocation(_ sdk: URL, fileManager: FileManager) throws {
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let parent = sdkDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolved = sdk.resolvingSymlinksInPath().standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard parent.hasPrefix(rootPath + "/"), resolved.path.hasPrefix(parent + "/"),
+              fileManager.fileExists(atPath: resolved.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw MobileBuildBackendError.toolchainInvalid("The SDK is missing or points outside the installed SDK directory.")
+        }
+    }
+
+    private func activationBlocker(for sdk: URL, fileManager: FileManager) -> String? {
+        guard runtimeRevision(fileManager: fileManager) == Self.expectedBundledRuntimeRevision else {
+            return "The installed compiler runtime revision is missing or incompatible."
+        }
+        do { try validateSDKLocation(sdk, fileManager: fileManager) }
+        catch { return String(describing: error) }
+        let resolved = sdk.resolvingSymlinksInPath().standardizedFileURL.path
+        for (path, directory) in [("SDKSettings.json", false), ("System/Library/Frameworks", true), ("usr/lib", true)] {
+            let item = sdk.appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL
+            var kind: ObjCBool = false
+            guard item.path.hasPrefix(resolved + "/"),
+                  fileManager.fileExists(atPath: item.path, isDirectory: &kind), kind.boolValue == directory else {
+                return "SDK is incomplete: \(path) is missing or invalid."
+            }
+        }
+        let settingsURL = sdk.appendingPathComponent("SDKSettings.json")
+        guard let settingsSize = try? settingsURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              settingsSize <= 1_048_576,
+              let settingsData = try? Data(contentsOf: settingsURL),
+              let settings = try? JSONSerialization.jsonObject(with: settingsData) as? [String: Any],
+              let version = settings["Version"] as? String,
+              !version.isEmpty, version.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ UInt($0) != nil }) else {
+            return "SDKSettings.json has no valid SDK version."
+        }
+        let prefix = "iPhoneOS"
+        let folderVersion = sdk.deletingPathExtension().lastPathComponent.dropFirst(prefix.count)
+        guard folderVersion.isEmpty || compareSDKNames(sdk.lastPathComponent, "iPhoneOS\(version).sdk") == .orderedSame else {
+            return "The SDK folder version does not match SDKSettings.json."
+        }
+        guard hasPrebuiltSwiftModule(for: sdk, fileManager: fileManager) else {
+            return "This compiler runtime has no prebuilt Swift module for SDK \(version)."
+        }
+        return nil
+    }
+
     /// Finds the selected iPhoneOS SDK in the prepared Darwin tree. When no
     /// explicit selection exists, falls back to the newest installed SDK to
     /// preserve behavior for imported/external toolchains.
@@ -236,17 +354,21 @@ public struct PreparedToolchain: Sendable, Hashable {
         )
         let candidates = contents.filter {
             $0.pathExtension == "sdk" && $0.lastPathComponent.hasPrefix("iPhoneOS")
+                && (!isXToolBundledRuntimeRoot || (try? validateSDKLocation($0, fileManager: fileManager)) != nil)
         }
-
         if let preferredName = preferrediPhoneOSSDKName(fileManager: fileManager),
            let preferred = candidates.first(where: { $0.lastPathComponent == preferredName }) {
-            return preferred
+            if !isXToolBundledRuntimeRoot || activationBlocker(for: preferred, fileManager: fileManager) == nil {
+                return preferred
+            }
         }
 
-        guard let sdk = candidates
-            .sorted(by: { compareSDKNames($0.lastPathComponent, $1.lastPathComponent) == .orderedDescending })
-            .first else {
-            throw MobileBuildBackendError.toolchainInvalid("No iPhoneOS SDK was found")
+        // A staged newer SDK is not selected by accident if the setting is
+        // missing; bundled runtimes must have their corresponding Swift data.
+        guard let sdk = candidates.sorted(by: {
+            compareSDKNames($0.lastPathComponent, $1.lastPathComponent) == .orderedDescending
+        }).first(where: { !isXToolBundledRuntimeRoot || activationBlocker(for: $0, fileManager: fileManager) == nil }) else {
+            throw MobileBuildBackendError.toolchainInvalid("No compatible iPhoneOS SDK was found")
         }
         return sdk
     }
