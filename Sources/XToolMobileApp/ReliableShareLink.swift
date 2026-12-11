@@ -14,8 +14,8 @@ struct ShareLink: View {
     let item: URL
     private let label: AnyView
 
-    @State private var isPresentingExporter = false
-    @State private var exportError: String?
+    @XToolState private var isPresentingExporter = false
+    @XToolState private var exportError: String?
 
     init<LabelContent: View>(
         item: URL,

@@ -9,7 +9,7 @@ struct IDEResizeHandle: View {
     var reversed = false
     var minimum: CGFloat = 160
     var maximum: CGFloat = 400
-    @State private var origin: CGFloat?
+    @XToolState private var origin: CGFloat?
     var body: some View {
         Rectangle().fill(Color.secondary.opacity(0.25))
             .frame(width: vertical ? 7 : nil, height: vertical ? nil : 7)
@@ -84,33 +84,33 @@ struct IDEProjectToolsView: View {
     let onSDKChanged: (PreparedToolchain) -> Void
     var frameworkProbeEngine: (any MobileProjectCompiler)? = nil
     var onFrameworkProbeRunningChanged: ((Bool) -> Void)? = nil
-    @State private var tab = "Files"
-    @State private var path = ""
-    @State private var newPath = ""
-    @State private var query = ""
-    @State private var hits: [IDEWorkspaceHit] = []
-    @State private var busy = false
-    @State private var message = ""
-    @State private var trashedPath: String?
-    @State private var trashURL: URL?
-    @State private var history: [URL] = []
-    @State private var recovered: MobileRecoveredBuildLog?
-    @State private var showLog = false
-    @State private var pendingBuildDeletion: URL?
-    @State private var showDeleteBuildConfirmation = false
+    @XToolState private var tab = "Files"
+    @XToolState private var path = ""
+    @XToolState private var newPath = ""
+    @XToolState private var query = ""
+    @XToolState private var hits: [IDEWorkspaceHit] = []
+    @XToolState private var busy = false
+    @XToolState private var message = ""
+    @XToolState private var trashedPath: String?
+    @XToolState private var trashURL: URL?
+    @XToolState private var history: [URL] = []
+    @XToolState private var recovered: MobileRecoveredBuildLog?
+    @XToolState private var showLog = false
+    @XToolState private var pendingBuildDeletion: URL?
+    @XToolState private var showDeleteBuildConfirmation = false
 
-    @State private var showingXIPImporter = false
-    @State private var sdkImportTask: Task<Void, Never>?
-    @State private var sdkImportProgress = 0.0
-    @State private var sdkImportStatus = "Choose an Xcode .xip to install its complete iPhoneOS SDK."
-    @State private var installedSDKs: [PreparedToolchain.InstalledSDK] = []
-    @State private var frameworkInventory: [String] = []
-    @State private var frameworkQuery = ""
-    @State private var frameworkInventoryError = ""
-    @State private var frameworkProbeTask: Task<MobileSDKFrameworkProbeReport, any Error>?
-    @State private var frameworkProbeSelected: String?
-    @State private var frameworkProbeReport: MobileSDKFrameworkProbeReport?
-    @State private var frameworkProbeError = ""
+    @XToolState private var showingXIPImporter = false
+    @XToolState private var sdkImportTask: Task<Void, Never>?
+    @XToolState private var sdkImportProgress = 0.0
+    @XToolState private var sdkImportStatus = "Choose an Xcode .xip to install its complete iPhoneOS SDK."
+    @XToolState private var installedSDKs: [PreparedToolchain.InstalledSDK] = []
+    @XToolState private var frameworkInventory: [String] = []
+    @XToolState private var frameworkQuery = ""
+    @XToolState private var frameworkInventoryError = ""
+    @XToolState private var frameworkProbeTask: Task<MobileSDKFrameworkProbeReport, any Error>?
+    @XToolState private var frameworkProbeSelected: String?
+    @XToolState private var frameworkProbeReport: MobileSDKFrameworkProbeReport?
+    @XToolState private var frameworkProbeError = ""
 
     private var builds: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

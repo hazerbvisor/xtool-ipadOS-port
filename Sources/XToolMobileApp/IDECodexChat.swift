@@ -297,12 +297,12 @@ struct IDEAssistantView: View {
     @ObservedObject var chat: IDECodexChat
     @AppStorage("codexServerURL") private var endpoint = ""
     @AppStorage("codexModel") private var model = ""
-    @State private var token = ""
-    @State private var tokenEndpoint = ""
-    @State private var prompt = ""
-    @State private var tab = "Connection"
-    @State private var selected: Set<String> = []
-    @State private var canUndo = false
+    @XToolState private var token = ""
+    @XToolState private var tokenEndpoint = ""
+    @XToolState private var prompt = ""
+    @XToolState private var tab = "Connection"
+    @XToolState private var selected: Set<String> = []
+    @XToolState private var canUndo = false
 
     var body: some View {
         VStack(spacing: 0) {

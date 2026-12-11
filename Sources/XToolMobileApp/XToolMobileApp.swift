@@ -15,66 +15,66 @@ struct XToolMobileApp: App {
 private struct MobileIDEView: View {
     private let capabilities = MobilePlatformCapabilities.current()
 
-    @State private var project: MobileProject?
-    @State private var buildCheck = ""
-    @State private var buildRoutes: [MobileBuildCheck.Entry] = []
-    @State private var selectedBuildRoot: URL?
-    @State private var buildScan = UUID()
-    @State private var scanningBuildRoutes = false
-    @State private var isRunningFrameworkProbe = false
-    @State private var toolchain: PreparedToolchain?
-    @State private var helloPlan: MobileCompilerPlan?
-    @State private var compilerEngine: MobileCompilerEngine?
-    @State private var compilerEngineStatus = "Not bundled"
-    @State private var projectScopeURL: URL?
-    @State private var toolchainScopeURL: URL?
-    @State private var toolchainSource = "None"
-    @State private var showingProjectImporter = false
-    @State private var showingToolchainImporter = false
-    @State private var logLines: [String] = ["xtool mobile ready"]
-    @State private var attemptedBundledRuntimeDiscovery = false
-    @State private var attemptedCompilerEngineDiscovery = false
-    @State private var isPreparingBundledRuntime = false
-    @State private var isCompilingHello = false
-    @State private var isRunningNativeProbe = false
-    @State private var isBuildingProject = false
-    @State private var projectBuildProgress: MobileBuildProgress?
-    @State private var latestIPA: URL?
-    @State private var previousBuildLog: MobileRecoveredBuildLog?
-    @State private var showingPreviousBuildLog = false
-    @State private var attemptedBuildLogRecovery = false
-    @State private var showingTools = false
-    @State private var showingGitHub = false
-    @State private var showingAssistant = false
+    @XToolState private var project: MobileProject?
+    @XToolState private var buildCheck = ""
+    @XToolState private var buildRoutes: [MobileBuildCheck.Entry] = []
+    @XToolState private var selectedBuildRoot: URL?
+    @XToolState private var buildScan = UUID()
+    @XToolState private var scanningBuildRoutes = false
+    @XToolState private var isRunningFrameworkProbe = false
+    @XToolState private var toolchain: PreparedToolchain?
+    @XToolState private var helloPlan: MobileCompilerPlan?
+    @XToolState private var compilerEngine: MobileCompilerEngine?
+    @XToolState private var compilerEngineStatus = "Not bundled"
+    @XToolState private var projectScopeURL: URL?
+    @XToolState private var toolchainScopeURL: URL?
+    @XToolState private var toolchainSource = "None"
+    @XToolState private var showingProjectImporter = false
+    @XToolState private var showingToolchainImporter = false
+    @XToolState private var logLines: [String] = ["xtool mobile ready"]
+    @XToolState private var attemptedBundledRuntimeDiscovery = false
+    @XToolState private var attemptedCompilerEngineDiscovery = false
+    @XToolState private var isPreparingBundledRuntime = false
+    @XToolState private var isCompilingHello = false
+    @XToolState private var isRunningNativeProbe = false
+    @XToolState private var isBuildingProject = false
+    @XToolState private var projectBuildProgress: MobileBuildProgress?
+    @XToolState private var latestIPA: URL?
+    @XToolState private var previousBuildLog: MobileRecoveredBuildLog?
+    @XToolState private var showingPreviousBuildLog = false
+    @XToolState private var attemptedBuildLogRecovery = false
+    @XToolState private var showingTools = false
+    @XToolState private var showingGitHub = false
+    @XToolState private var showingAssistant = false
     @StateObject private var assistantClient = IDECodexChat()
     @StateObject private var githubClient = IDEGitHubClient()
-    @State private var toolsPath = ""
-    @State private var toolsTab = "Files"
-    @State private var findVisible = false
-    @State private var findText = ""
-    @State private var replacement = ""
-    @State private var editorCommand: IDEEditorCommand?
-    @State private var splitEditor = false
-    @State private var secondDocumentID: URL?
-    @State private var navigatorWidth: CGFloat = 245
-    @State private var inspectorWidth: CGFloat = 270
-    @State private var consoleHeight: CGFloat = 215
-    @State private var diagnostics: [MobileSourceDiagnostic] = []
-    @State private var completionSymbols: [String] = []
-    @State private var buildPhase = ""
-    @State private var completedSteps = 0
-    @State private var totalSteps = 1
-    @State private var lastAIEdit: MobileWorkspaceTools.AppliedEdits?
+    @XToolState private var toolsPath = ""
+    @XToolState private var toolsTab = "Files"
+    @XToolState private var findVisible = false
+    @XToolState private var findText = ""
+    @XToolState private var replacement = ""
+    @XToolState private var editorCommand: IDEEditorCommand?
+    @XToolState private var splitEditor = false
+    @XToolState private var secondDocumentID: URL?
+    @XToolState private var navigatorWidth: CGFloat = 245
+    @XToolState private var inspectorWidth: CGFloat = 270
+    @XToolState private var consoleHeight: CGFloat = 215
+    @XToolState private var diagnostics: [MobileSourceDiagnostic] = []
+    @XToolState private var completionSymbols: [String] = []
+    @XToolState private var buildPhase = ""
+    @XToolState private var completedSteps = 0
+    @XToolState private var totalSteps = 1
+    @XToolState private var lastAIEdit: MobileWorkspaceTools.AppliedEdits?
 
-    @State private var navigatorVisible = true
-    @State private var inspectorVisible = true
-    @State private var consoleVisible = true
-    @State private var navigatorSearch = ""
-    @State private var navigatorEntries: [IDEFileEntry] = []
-    @State private var documents: [IDEDocument] = []
-    @State private var activeDocumentID: URL?
-    @State private var selectedInspectorTab: InspectorTab = .file
-    @State private var selectedConsoleTab: ConsoleTab = .build
+    @XToolState private var navigatorVisible = true
+    @XToolState private var inspectorVisible = true
+    @XToolState private var consoleVisible = true
+    @XToolState private var navigatorSearch = ""
+    @XToolState private var navigatorEntries: [IDEFileEntry] = []
+    @XToolState private var documents: [IDEDocument] = []
+    @XToolState private var activeDocumentID: URL?
+    @XToolState private var selectedInspectorTab: InspectorTab = .file
+    @XToolState private var selectedConsoleTab: ConsoleTab = .build
 
     var body: some View {
         VStack(spacing: 0) {

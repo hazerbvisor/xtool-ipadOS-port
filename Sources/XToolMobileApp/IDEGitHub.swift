@@ -639,11 +639,11 @@ struct IDEGitHubView: View {
     @ObservedObject var client: IDEGitHubClient
 
     @AppStorage("githubOAuthClientID") private var clientID = ""
-    @State private var tab = "Repositories"
-    @State private var repository = ""
-    @State private var branch = ""
-    @State private var personalToken = ""
-    @State private var error = ""
+    @XToolState private var tab = "Repositories"
+    @XToolState private var repository = ""
+    @XToolState private var branch = ""
+    @XToolState private var personalToken = ""
+    @XToolState private var error = ""
 
     var body: some View {
         VStack(spacing: 0) {

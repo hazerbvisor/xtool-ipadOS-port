@@ -3,15 +3,15 @@ import SwiftUI
 import XToolMobileCore
 
 struct IDEWindowsToolsView: View {
-    @State private var source = """
+    @XToolState private var source = """
     int _start(void) {
         return 42;
     }
     """
-    @State private var backendStatus = "Checking TinyCC backend…"
-    @State private var buildStatus = "Build a tiny x86_64 PE64 executable for WinPad testing."
-    @State private var builtExecutable: URL?
-    @State private var isBuilding = false
+    @XToolState private var backendStatus = "Checking TinyCC backend…"
+    @XToolState private var buildStatus = "Build a tiny x86_64 PE64 executable for WinPad testing."
+    @XToolState private var builtExecutable: URL?
+    @XToolState private var isBuilding = false
 
     var body: some View {
         Form {

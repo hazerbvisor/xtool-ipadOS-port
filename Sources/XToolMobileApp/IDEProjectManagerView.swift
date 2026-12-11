@@ -24,14 +24,14 @@ struct IDEProjectManagerView: View {
     let currentRoot: URL?
     let onOpen: (URL) -> Void
 
-    @State private var projects: [IDESavedProject] = []
-    @State private var query = ""
-    @State private var message = ""
-    @State private var pendingDelete: IDESavedProject?
-    @State private var pendingRename: IDESavedProject?
-    @State private var renameText = ""
-    @State private var showingDeleteConfirmation = false
-    @State private var showingRenamePrompt = false
+    @XToolState private var projects: [IDESavedProject] = []
+    @XToolState private var query = ""
+    @XToolState private var message = ""
+    @XToolState private var pendingDelete: IDESavedProject?
+    @XToolState private var pendingRename: IDESavedProject?
+    @XToolState private var renameText = ""
+    @XToolState private var showingDeleteConfirmation = false
+    @XToolState private var showingRenamePrompt = false
     @AppStorage("xtoolProjectLastOpened") private var lastOpenedStorage = "{}"
 
     private var projectsRoot: URL {
