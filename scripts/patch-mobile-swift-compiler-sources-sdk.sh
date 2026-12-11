@@ -101,7 +101,7 @@ else:
 # Select the SDK headers before either the swiftly or ordinary host fallback.
 host_anchor = '''  elseif(swift_exec_bin_dir MATCHES ".*/swiftly/bin")
 '''
-target_shims_patch = '''  elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND XTOOL_FRONTEND_LIBRARY_ONLY)
+legacy_target_shims_patch = '''  elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND XTOOL_FRONTEND_LIBRARY_ONLY)
     # XTool Mobile: resolve swift/shims headers from the target SDK only.
     # Adding the Linux compiler's ../lib imports duplicate SwiftShims,
     # _SwiftConcurrencyShims, SwiftOverlayShims and _SynchronizationShims.
@@ -113,8 +113,25 @@ target_shims_patch = '''  elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND XTOOL_FRON
   elseif(swift_exec_bin_dir MATCHES ".*/swiftly/bin")
 '''
 
+# The Swift 6.4 Linux frontend does not walk usr/lib recursively to find
+# this module map. Keep the existing include for other SDK headers and also
+# point at the exact shims directory. Upgrade the old branch in place, not
+# by inserting a second elseif before the upstream host-toolchain branch.
+legacy_include = 'list(APPEND sdk_option "-I" "${sdk_path}/usr/lib")'
+direct_include = 'list(APPEND sdk_option "-I" "${sdk_path}/usr/lib/swift/shims")'
+direct_shims_patch = legacy_target_shims_patch.replace(legacy_include, direct_include)
+target_shims_patch = legacy_target_shims_patch.replace(
+    legacy_include,
+    'list(APPEND sdk_option "-I" "${sdk_path}/usr/lib" "-I" "${sdk_path}/usr/lib/swift/shims")',
+)
 if target_shims_patch in s:
     print('SwiftCompilerSources target-only SwiftShims fix: already applied')
+elif legacy_target_shims_patch in s or direct_shims_patch in s:
+    previous_patch = direct_shims_patch if direct_shims_patch in s else legacy_target_shims_patch
+    s = s.replace(previous_patch, target_shims_patch, 1)
+    print('SwiftCompilerSources target-only SwiftShims fix: upgraded SDK include search')
+elif 'XTool Mobile: resolve swift/shims headers from the target SDK only.' in s:
+    raise SystemExit('error: SwiftCompilerSources has an unrecognized XTool shims patch; no changes written')
 elif s.count(host_anchor) == 1:
     s = s.replace(host_anchor, target_shims_patch, 1)
     print('SwiftCompilerSources target-only SwiftShims fix: applied')

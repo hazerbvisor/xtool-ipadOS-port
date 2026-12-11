@@ -9,6 +9,8 @@ SRC_ROOT="$WORK_ROOT/src"
 BUILD_ROOT="$WORK_ROOT/build-ios"
 PACKAGE_ROOT="$WORK_ROOT/package"
 NATIVE_ROOT="$WORK_ROOT/native-tools"
+HOST_BUILD="$WORK_ROOT/host-tblgen"
+MATCHED_HOST_TOOLS="${XTOOL_SOURCE_MATCHED_HOST_TOOLS:-0}"
 DARWIN_ROOT="${DARWIN_SDK_ROOT:-$HOME/.swiftpm/swift-sdks/darwin.artifactbundle}"
 IOS_PLATFORM="$DARWIN_ROOT/Developer/Platforms/iPhoneOS.platform"
 DARWIN_TOOLCHAIN="$DARWIN_ROOT/Developer/Toolchains/XcodeDefault.xctoolchain"
@@ -56,8 +58,6 @@ CLANG="$(find_exec clang "${XTOOL_HOST_CLANG:-}" /opt/swift/usr/bin/clang "$(com
 CLANGXX="$(find_exec clang++ "${XTOOL_HOST_CLANGXX:-}" /opt/swift/usr/bin/clang++ "$(command -v clang++ 2>/dev/null || true)")"
 LLVM_AR="$(find_exec llvm-ar "${XTOOL_HOST_LLVM_AR:-}" /opt/swift/usr/bin/llvm-ar "$(command -v llvm-ar 2>/dev/null || true)")"
 LLVM_RANLIB="$(find_exec llvm-ranlib "${XTOOL_HOST_LLVM_RANLIB:-}" /opt/swift/usr/bin/llvm-ranlib "$(command -v llvm-ranlib 2>/dev/null || true)")"
-LLVM_TBLGEN="$(find_exec llvm-tblgen "${XTOOL_HOST_LLVM_TBLGEN:-}" /opt/swift/usr/bin/llvm-tblgen /data/data/com.termux/files/usr/bin/llvm-tblgen "$(command -v llvm-tblgen 2>/dev/null || true)")"
-CLANG_TBLGEN="$(find_exec clang-tblgen "${XTOOL_HOST_CLANG_TBLGEN:-}" /opt/swift/usr/bin/clang-tblgen /data/data/com.termux/files/usr/bin/clang-tblgen "$(command -v clang-tblgen 2>/dev/null || true)")"
 NINJA="$(find_exec ninja /usr/bin/ninja /data/data/com.termux/files/usr/bin/ninja "$(command -v ninja 2>/dev/null || true)")"
 CMAKE="$(find_exec cmake /usr/bin/cmake "$(command -v cmake 2>/dev/null || true)")"
 
@@ -136,20 +136,48 @@ prepare_sources() {
   echo "cmark HEAD:"; git -C "$SRC_ROOT/cmark" log -1 --oneline
 }
 
+link_native_tool() {
+  local tool="$1" path="$2"
+  # The wrapper prepends this directory to PATH. Do not turn one of
+  # its existing links into a self-link when command -v finds that shim.
+  if [[ -n "$path" && "$path" != "$NATIVE_ROOT/bin/$tool" ]]; then
+    ln -sfn "$path" "$NATIVE_ROOT/bin/$tool"
+  fi
+}
+
 prepare_native_tools() {
+  if [[ "$MATCHED_HOST_TOOLS" == 1 ]]; then
+    LLVM_TBLGEN="$(find_exec llvm-tblgen "$HOST_BUILD/bin/llvm-tblgen")"
+    CLANG_TBLGEN="$(find_exec clang-tblgen "$HOST_BUILD/bin/clang-tblgen")"
+  else
+    LLVM_TBLGEN="$(find_exec llvm-tblgen "${XTOOL_HOST_LLVM_TBLGEN:-}" /opt/swift/usr/bin/llvm-tblgen /data/data/com.termux/files/usr/bin/llvm-tblgen "$(command -v llvm-tblgen 2>/dev/null || true)")"
+    CLANG_TBLGEN="$(find_exec clang-tblgen "${XTOOL_HOST_CLANG_TBLGEN:-}" /opt/swift/usr/bin/clang-tblgen /data/data/com.termux/files/usr/bin/clang-tblgen "$(command -v clang-tblgen 2>/dev/null || true)")"
+  fi
+
   mkdir -p "$NATIVE_ROOT/bin"
-  ln -sfn "$LLVM_TBLGEN" "$NATIVE_ROOT/bin/llvm-tblgen"
-  ln -sfn "$CLANG_TBLGEN" "$NATIVE_ROOT/bin/clang-tblgen"
-  for tool in llvm-config llvm-profdata llvm-ar llvm-ranlib clang clang++; do
-    local path=""
+  link_native_tool llvm-tblgen "$LLVM_TBLGEN"
+  link_native_tool clang-tblgen "$CLANG_TBLGEN"
+  link_native_tool llvm-ar "$LLVM_AR"
+  link_native_tool llvm-ranlib "$LLVM_RANLIB"
+  link_native_tool clang "$CLANG"
+  link_native_tool clang++ "$CLANGXX"
+  local tool path
+  for tool in llvm-config llvm-profdata; do
     path="$(command -v "$tool" 2>/dev/null || true)"
     if [[ -z "$path" && -x "/opt/swift/usr/bin/$tool" ]]; then path="/opt/swift/usr/bin/$tool"; fi
-    if [[ -n "$path" ]]; then ln -sfn "$path" "$NATIVE_ROOT/bin/$tool"; fi
+    link_native_tool "$tool" "$path"
   done
 }
 
 configure_engine() {
+  [[ -n "$INSTALL_NAME_TOOL" ]] || die "llvm-install-name-tool not found. Install Debian LLVM tools and rerun."
   prepare_sources
+  local linker_setting=()
+  if [[ "$MATCHED_HOST_TOOLS" == 1 ]]; then
+    XTOOL_HOST_CLANG="$CLANG" XTOOL_HOST_CLANGXX="$CLANGXX" \
+      bash "$REPO_ROOT/scripts/repair-mobile-compiler-linker.sh" --prepare
+    linker_setting=("-DXTOOL_MACHO_LINKER=$HOST_BUILD/bin/ld64.lld")
+  fi
   prepare_native_tools
 
   section "cross configuration"
@@ -169,9 +197,12 @@ configure_engine() {
   echo "LLVM host tools:    excluded from install/build"
   echo "jobs later:         $JOBS"
 
-  [[ -n "$INSTALL_NAME_TOOL" ]] || die "llvm-install-name-tool not found. Install Debian LLVM tools and rerun."
-
-  rm -rf "$BUILD_ROOT" "$PACKAGE_ROOT"
+  if [[ "$MATCHED_HOST_TOOLS" != 1 ]]; then
+    # Keep the behavior of the separate legacy (6.3.x) bootstrap.
+    rm -rf "$BUILD_ROOT" "$PACKAGE_ROOT"
+  elif [[ -f "$BUILD_ROOT/CMakeCache.txt" ]]; then
+    echo "Reconfiguring in place; Ninja will reuse compatible compiler objects."
+  fi
   mkdir -p "$BUILD_ROOT" "$PACKAGE_ROOT" "$WORK_ROOT/empty-string-processing" "$WORK_ROOT/empty-swift-syntax"
 
   "$CMAKE" -S "$SRC_ROOT/llvm-project/llvm" -B "$BUILD_ROOT" -G Ninja \
@@ -208,6 +239,8 @@ configure_engine() {
     -DLLVM_DEFAULT_TARGET_TRIPLE="$TARGET" \
     -DLLVM_TABLEGEN="$LLVM_TBLGEN" \
     -DCLANG_TABLEGEN="$CLANG_TBLGEN" \
+    -DLLD_BUILD_TOOLS=OFF \
+    "${linker_setting[@]}" \
     -DLLVM_BUILD_TOOLS=OFF \
     -DLLVM_BUILD_UTILS=OFF \
     -DLLVM_INCLUDE_TOOLS=ON \
@@ -301,7 +334,10 @@ show_status() {
 }
 
 case "$MODE" in
-  prepare) prepare_sources; prepare_native_tools ;;
+  prepare)
+    prepare_sources
+    if [[ "$MATCHED_HOST_TOOLS" != 1 ]]; then prepare_native_tools; fi
+    ;;
   configure) configure_engine ;;
   build) build_engine ;;
   status) show_status ;;

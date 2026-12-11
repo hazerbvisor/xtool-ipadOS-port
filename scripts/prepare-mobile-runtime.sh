@@ -434,7 +434,9 @@ if command -v tar >/dev/null 2>&1; then
     # Apple SDKs contain individual filenames longer than classic USTAR's
     # 100-byte name field. PAX stores those paths in extended headers while
     # keeping the archive dependency-free and readable by xtool's tiny extractor.
-    tar --format=pax \
+    # RuntimeArchive only installs files/symlinks, not tar hardlinks.
+    # Store each hardlinked file's contents so its aliases survive import.
+    tar --format=pax --hard-dereference \
       --pax-option=delete=atime,delete=ctime \
       -cf "$ARCHIVE" "$(basename "$OUT_ROOT")"
   )

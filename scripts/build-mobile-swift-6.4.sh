@@ -93,6 +93,9 @@ export XTOOL_REQUIRED_HOST_SWIFT="$SWIFT_VERSION"
 export XTOOL_REQUIRED_IOS_SDK="$SDK_VERSION"
 export XTOOL_IOS_SDK_PATH="$SDK"
 export XTOOL_RUNTIME_REVISION="swift-sdk-v8-swift643-ios272"
+export XTOOL_SOURCE_MATCHED_HOST_TOOLS=1
+# The pinned LLVM release contains an older minimum for some CMake subprojects.
+export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 BUILD_PROFILE="$ROOT/.build/$PROFILE"
 export XTOOL_COMPILER_WORK="$BUILD_PROFILE/engine"
 RUNTIME="$BUILD_PROFILE/XToolMobileRuntime-swift643"
@@ -101,22 +104,83 @@ IPA="$BUILD_PROFILE/XToolMobileApp-unsigned.ipa"
 
 cd "$ROOT"
 mkdir -p "$BUILD_PROFILE"
-# Validate SDK module serialization/import before the much larger engine build.
-bash scripts/prepare-mobile-runtime.sh "$RUNTIME"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$BUILD_PROFILE/.build.lock"
+  flock -n 9 || die "another build is already running for $PROFILE"
+fi
+
+RUNTIME_SDK="$RUNTIME/${SDK#"$DARWIN_SDK_ROOT"/}"
+RUNTIME_INPUTS="$BUILD_PROFILE/runtime.inputs"
+# The SDK build metadata, selected compiler and prep code identify this derived
+# runtime. Use XTOOL_REFRESH_RUNTIME=1 when editing headers in place.
+RUNTIME_KEY="$(python3 - "$ROOT" "$DARWIN_SDK_ROOT" "$SDK" "$HOST_BIN" "$XTOOL_RUNTIME_REVISION" <<'PY'
+from pathlib import Path
+import hashlib
+import sys
+
+root, bundle, sdk, host = map(Path, sys.argv[1:5])
+key = hashlib.sha256()
+for value in (sys.argv[5], str(bundle), str(sdk.resolve()), str(host)):
+    key.update(value.encode() + b'\0')
+for path in (
+    root / 'scripts/prepare-mobile-runtime.sh',
+    root / 'scripts/repair-mobile-swift-shims.py',
+    bundle / 'info.json',
+    bundle / 'swift-sdk.json',
+    bundle / 'toolset.json',
+    bundle / 'darwin-sdk-version.txt',
+    sdk / 'SDKSettings.json',
+    sdk / 'System/Library/CoreServices/SystemVersion.plist',
+):
+    key.update(str(path).encode() + b'\0')
+    if path.exists():
+        key.update(path.read_bytes())
+    key.update(b'\0')
+for name in ('swiftc', 'swift-frontend', 'clang'):
+    binary = (host / name).resolve()
+    if binary.exists():
+        st = binary.stat()
+        key.update(f'{binary}:{st.st_size}:{st.st_mtime_ns}\n'.encode())
+print(key.hexdigest())
+PY
+)"
+if [[ "${XTOOL_REFRESH_RUNTIME:-0}" != 1 && -s "$RUNTIME.tar" &&
+      -s "$RUNTIME_SDK/SDKSettings.json" && -s "$RUNTIME_SDK/usr/lib/swift/shims/module.modulemap" &&
+      -f "$RUNTIME_INPUTS" && "$(cat "$RUNTIME_INPUTS")" == "$RUNTIME_KEY" ]]; then
+  echo "Reusing validated Swift $SWIFT_VERSION / iPhoneOS $SDK_VERSION runtime."
+else
+  # Only publish a checkpoint after SDK imports were validated and tar finished.
+  rm -f "$RUNTIME_INPUTS"
+  bash scripts/prepare-mobile-runtime.sh "$RUNTIME"
+  printf '%s\n' "$RUNTIME_KEY" > "$RUNTIME_INPUTS"
+fi
+
 # Compiler CMake must see the same repaired shims and Clang headers as the
 # validated runtime; do not cross-build it against an unbound SDK source.
+MACHO_LINKER="$XTOOL_COMPILER_WORK/host-tblgen/bin/ld64.lld"
 (
   export DARWIN_SDK_ROOT="$RUNTIME"
-  export XTOOL_IOS_SDK_PATH="$RUNTIME/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/$(basename "$SDK")"
+  export XTOOL_IOS_SDK_PATH="$RUNTIME_SDK"
   bash scripts/run-mobile-compiler-engine.sh configure
+  # Catch a wrong host linker or an incompatible SDK before hours of compiling.
+  LINK_CHECK="$XTOOL_COMPILER_WORK/link-smoke"
+  DEPLOYMENT="${XTOOL_IOS_DEPLOYMENT_TARGET:-16.0}"
+  mkdir -p "$LINK_CHECK"
+  printf 'int xtool_link_probe(void) { return 0; }\n' |
+    "$HOST_BIN/clang" --target="arm64-apple-ios$DEPLOYMENT" -x c -c - -o "$LINK_CHECK/probe.o"
+  "$MACHO_LINKER" -dylib -arch arm64 -platform_version ios "$DEPLOYMENT" "$SDK_VERSION" \
+    -syslibroot "$RUNTIME_SDK" "$LINK_CHECK/probe.o" -lSystem -o "$LINK_CHECK/probe.dylib"
   bash scripts/patch-mobile-compiler-sdk-macro-interface.sh
   bash scripts/run-mobile-compiler-engine.sh build
 )
-"$HOST_BIN/swift" build --scratch-path "$APP_BUILD" --swift-sdks-path "$SDK_COLLECTION" \
-  --swift-sdk "$TRIPLE" --product XToolMobileApp -c "$CONFIGURATION" \
-  -Xswiftc -DXTOOL_SWIFT_643_RUNTIME
-APP_BIN="$("$HOST_BIN/swift" build --scratch-path "$APP_BUILD" --swift-sdks-path "$SDK_COLLECTION" \
-  --swift-sdk "$TRIPLE" -c "$CONFIGURATION" --show-bin-path)"
+# On Linux a minimal Darwin Swift SDK can be used by the native build system,
+# even though the default Swift Build backend expects Xcode platform metadata.
+APP_BUILD_FLAGS=(--build-system "${XTOOL_SWIFTPM_BUILD_SYSTEM:-native}"
+  --scratch-path "$APP_BUILD" --swift-sdks-path "$SDK_COLLECTION"
+  --swift-sdk "$TRIPLE" -c "$CONFIGURATION")
+"$HOST_BIN/swift" build "${APP_BUILD_FLAGS[@]}" --product XToolMobileApp \
+  -Xswiftc -DXTOOL_SWIFT_643_RUNTIME -Xswiftc "-ld-path=$MACHO_LINKER"
+APP_BIN="$("$HOST_BIN/swift" build "${APP_BUILD_FLAGS[@]}" --show-bin-path)"
 CONFIGURATION="$CONFIGURATION" TRIPLE="$TRIPLE" \
 XTOOL_APP_BUILD_DIR="$APP_BIN" \
 XTOOL_PACKAGE_STAGE="$BUILD_PROFILE/package" XTOOL_PACKAGE_IPA="$IPA" \
