@@ -17,6 +17,7 @@ jobs:
         run: |
           bash scripts/test-mobile-project.sh
           bash scripts/test-mobile-swift-6.4-preflight.sh
+          bash scripts/test-mobile-swift-6.4-recovery.sh
       - name: Type-check and build iOS app sources
         run: |
           set -o pipefail
