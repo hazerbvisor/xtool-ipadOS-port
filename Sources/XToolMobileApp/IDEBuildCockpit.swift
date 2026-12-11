@@ -243,7 +243,9 @@ private struct IDEBuildIssueRow: View {
 
 struct IDEBuildDoctorCard: View {
     let report: MobileBuildDoctor.Report?
-    let onReview: () -> Void
+    let canCheck: Bool
+    let onCheck: () -> Void
+    let onReviewProject: () -> Void
     let onImportSDK: () -> Void
 
     var body: some View {
@@ -251,9 +253,10 @@ struct IDEBuildDoctorCard: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Build Doctor").font(.subheadline.weight(.semibold)).foregroundStyle(IDETheme.ink)
                 Spacer(minLength: 4)
-                Button("Check", action: onReview).buttonStyle(.plain)
+                Button("Check", action: onCheck).buttonStyle(.plain)
                     .font(.caption.weight(.semibold)).foregroundStyle(IDETheme.accent)
-                    .accessibilityLabel("Run Build Doctor again")
+                    .disabled(!canCheck)
+                    .accessibilityLabel("Run Build Doctor")
             }
             if let report {
                 Text(report.status.rawValue).font(.caption.weight(.semibold))
@@ -277,12 +280,30 @@ struct IDEBuildDoctorCard: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(finding.title).font(.caption.weight(.semibold)).foregroundStyle(IDETheme.ink)
             Text(finding.detail).font(.caption).foregroundStyle(IDETheme.muted).textSelection(.enabled)
-            if finding.action == .importSDK {
+            switch finding.action {
+            case .some(.importSDK):
                 Button("Import SDK…", action: onImportSDK)
                     .buttonStyle(.plain)
                     .foregroundStyle(IDETheme.accent)
                     .font(.caption.weight(.semibold))
                     .frame(minHeight: 36)
+            case .some(.reviewProject):
+                Button("Review Project…", action: onReviewProject)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(IDETheme.accent)
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 36)
+            case .some(.prepareOnHost):
+                DisclosureGroup {
+                    Text("For SwiftPM, export a frozen graph on a trusted host with prepare-mobile-project.py. For Xcode-only inputs, produce the files listed above on a Mac or build the full IPA there.")
+                        .foregroundStyle(IDETheme.muted)
+                        .textSelection(.enabled)
+                } label: {
+                    Text("Prepare on Host").fontWeight(.semibold)
+                }
+                .font(.caption)
+            default:
+                EmptyView()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

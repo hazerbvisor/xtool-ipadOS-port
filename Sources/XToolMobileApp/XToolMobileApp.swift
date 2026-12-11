@@ -1061,14 +1061,11 @@ private struct MobileIDEView: View {
     private var buildInspector: some View {
         inspectorHeading("Build & Export")
         if project != nil {
-            IDEBuildDoctorCard(report: doctorReport, onReview: openProjectSettings,
+            IDEBuildDoctorCard(report: doctorReport,
+                canCheck: !isBuilding && !scanningBuildRoutes && !checkingDoctor && selectedRoute != nil,
+                onCheck: checkDoctor, onReviewProject: openProjectSettings,
                 onImportSDK: { afterOverlay(.tools(tab: "SDK", path: "")) })
             if checkingDoctor { ProgressView("Checking build inputs…").font(.caption) }
-            else {
-                Button("Refresh Build Check", systemImage: "arrow.clockwise") { checkDoctor() }
-                    .buttonStyle(IDEChromeButton())
-                    .disabled(isBuilding || selectedRoute == nil)
-            }
         }
 
         Button {
