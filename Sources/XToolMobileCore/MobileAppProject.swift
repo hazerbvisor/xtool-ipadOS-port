@@ -16,6 +16,7 @@ public struct MobileAppManifest: Codable, Sendable {
     public var moduleSearchPaths: [String]?
     public var linkerFlags: [String]?
     public var infoPlist: String?
+    var xcodeInfoPlist: XcodeInfoPlist?
     public var shortVersion: String?
     public var buildVersion: String?
     public var reuseCompilerEngine: Bool?
@@ -23,6 +24,51 @@ public struct MobileAppManifest: Codable, Sendable {
     public var extensions: [AppExtension]?
     public var binaryFrameworks: [BinaryFramework]?
     public var nativeArtifacts: [NativeArtifact]?
+
+    /// Typed settings produced by the standalone .xcodeproj importer. The
+    /// package defaults remain unchanged for projects using an explicit plist.
+    struct XcodeInfoPlist: Codable, Sendable {
+        enum Orientation: String, Codable, Sendable {
+            case portrait = "UIInterfaceOrientationPortrait"
+            case portraitUpsideDown = "UIInterfaceOrientationPortraitUpsideDown"
+            case landscapeLeft = "UIInterfaceOrientationLandscapeLeft"
+            case landscapeRight = "UIInterfaceOrientationLandscapeRight"
+        }
+
+        let deviceFamilies: [Int]?
+        let orientations: [Orientation]?
+        let phoneOrientations: [Orientation]?
+        let padOrientations: [Orientation]?
+        let indirectInputEvents: Bool?
+        let generateSceneManifest: Bool?
+        let generateLaunchScreen: Bool?
+        let requiresFullScreen: Bool?
+
+        var values: [String: Any] {
+            var plist: [String: Any] = [:]
+            if let deviceFamilies { plist["UIDeviceFamily"] = deviceFamilies }
+            if let orientations = orientations ?? phoneOrientations {
+                plist["UISupportedInterfaceOrientations"] = orientations.map(\.rawValue)
+            }
+            if let phoneOrientations {
+                plist["UISupportedInterfaceOrientations~iphone"] = phoneOrientations.map(\.rawValue)
+            }
+            if let orientations = padOrientations ?? orientations {
+                plist["UISupportedInterfaceOrientations~ipad"] = orientations.map(\.rawValue)
+            }
+            if let indirectInputEvents {
+                plist["UIApplicationSupportsIndirectInputEvents"] = indirectInputEvents
+            }
+            if generateSceneManifest == true {
+                plist["UIApplicationSceneManifest"] = [
+                    "UIApplicationSupportsMultipleScenes": true,
+                    "UISceneConfigurations": [String: Any](),
+                ] as [String: Any]
+            }
+            if let requiresFullScreen { plist["UIRequiresFullScreen"] = requiresFullScreen }
+            return plist
+        }
+    }
 
     public struct Target: Codable, Sendable {
         public var name: String

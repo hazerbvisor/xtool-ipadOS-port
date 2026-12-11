@@ -18,6 +18,10 @@ enum BuildDiscoveryChecks {
         """
         let appMarker = ios.appendingPathComponent(MobileAppManifest.filename)
         try Data(json.utf8).write(to: appMarker)
+        let dotted = try directory("apps/ios.v2")
+        try Data(json.utf8).write(to: dotted.appendingPathComponent(MobileAppManifest.filename))
+        let archived = try directory("artifacts/saved.xcarchive")
+        try Data(json.utf8).write(to: archived.appendingPathComponent(MobileAppManifest.filename))
         let rust = try directory("services/worker")
         try Data("[package]\n".utf8).write(to: rust.appendingPathComponent("Cargo.toml"))
         let script = try directory("web")
@@ -32,12 +36,24 @@ enum BuildDiscoveryChecks {
         try MobileProject(root: root).validate()
         let entries = MobileBuildCheck.discover(in: root)
         let byPath = Dictionary(uniqueKeysWithValues: entries.map { ($0.relativePath, $0) })
-        guard entries.count == 4,
+        guard entries.count == 5,
               byPath["."]?.hostConfigs.first?.contains("GitHub Actions") == true,
               byPath["apps/ios"]?.permitsLocalBuild == true,
+              byPath["apps/ios.v2"]?.permitsLocalBuild == true,
+              byPath["artifacts/saved.xcarchive"] == nil,
               byPath["services/worker"]?.route == .host,
               byPath["web"]?.route == .script else {
             throw MobileProjectBuildError.invalid("Invalid monorepo route table: \(entries)")
+        }
+        guard MobileBuildCheck.isBuildMarkerPath("apps/ios.v2/xtool-mobile.json"),
+              MobileBuildCheck.isBuildMarkerPath("apps/ios/Foo.xcodeproj/project.pbxproj"),
+              MobileBuildCheck.isBuildMarkerPath("apps/ios/Foo.xcworkspace/contents.xcworkspacedata"),
+              MobileBuildCheck.isBuildMarkerPath("services/worker/Cargo.toml"),
+              !MobileBuildCheck.isBuildMarkerPath("artifacts/saved.xcarchive/xtool-mobile.json"),
+              !MobileBuildCheck.isBuildMarkerPath("vendor/Dependency/xtool-mobile.json"),
+              !MobileBuildCheck.isBuildMarkerPath("a/b/c/d/e/Package.swift"),
+              !MobileBuildCheck.isBuildMarkerPath("a/README.md") else {
+            throw MobileProjectBuildError.invalid("Remote build markers do not match local depth, bundles, and nested projects.")
         }
         try Data("{invalid".utf8).write(to: appMarker)
         guard MobileBuildCheck.discover(in: root).first(where: { $0.relativePath == "apps/ios" })?.route == .setup else {

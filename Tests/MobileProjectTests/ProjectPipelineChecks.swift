@@ -91,6 +91,24 @@ private final class CancelDuringPackaging: @unchecked Sendable {
         try require(xcodeEngine.modules == ["Hello"], "Xcode app flows through existing compiler boundary")
         try require(xcodeIPA.range(of: Data("Payload/Hello.app/message.json".utf8)) != nil, "Xcode resource in IPA")
         try require(xcodeIPA.range(of: Data("org.example.hello".utf8)) != nil, "Xcode bundle identifier in IPA")
+        try require(xcodeIPA.range(of: Data("Payload/Hello.app/catalyst.txt".utf8)) == nil, "Catalyst-only resource excluded from iPhoneOS IPA")
+        try require(xcodeEngine.swiftArguments.flatMap { $0 }.allSatisfy { !$0.hasSuffix("Catalyst.swift") }, "Catalyst-only source excluded from Swift job")
+        // StoreZIP does not compress the generated Info.plist entry.
+        let openMarker = Data("<?xml".utf8), closeMarker = Data("</plist>".utf8)
+        guard let start = xcodeIPA.range(of: openMarker), let end = xcodeIPA.range(of: closeMarker),
+              start.lowerBound < end.upperBound,
+              let info = try PropertyListSerialization.propertyList(from: xcodeIPA.subdata(in: start.lowerBound..<end.upperBound),
+                  format: nil) as? [String: Any] else {
+            throw MobileProjectBuildError.invalid("Missing imported app Info.plist in IPA")
+        }
+        try require(info["UIDeviceFamily"] as? [Int] == [2], "Xcode iPad-only target is not made universal")
+        try require(info["UISupportedInterfaceOrientations~ipad"] as? [String] == ["UIInterfaceOrientationLandscapeLeft"],
+                    "Xcode orientation is preserved in IPA")
+        try require(info["UIRequiresFullScreen"] as? Bool == true && info["UIApplicationSupportsIndirectInputEvents"] as? Bool == false,
+                    "Xcode-generated Boolean values are preserved")
+        try require((info["UIApplicationSceneManifest"] as? [String: Any])?["UIApplicationSupportsMultipleScenes"] as? Bool == true,
+                    "enabled Xcode scene manifest is emitted")
+        try require(info["UILaunchScreen"] == nil, "disabled Xcode launch-screen generation does not produce a plist entry")
         try require(!fm.fileExists(atPath: imported.root.appendingPathComponent(MobileAppManifest.filename).path),
                     "building an imported Xcode project does not write a manifest into it")
 
@@ -256,6 +274,16 @@ private func workspaceChecks(in root: URL) throws {
     try require(loopback.scheme == "ws", "localhost development transport remains supported")
     try require(MobileConnectionSettings.githubFailure(status: 401).contains("token"), "credential rejection has actionable guidance")
     try require(MobileConnectionSettings.githubFailure(status: 403, rateLimited: true).contains("limit"), "rate limit differs from permission failure")
+    let commit = String(repeating: "a", count: 40)
+    let rawPath = "Sources/space #? % 名.swift"
+    let rawURL = MobileConnectionSettings.githubPublicSourceURL(repository: "owner/repo", commit: commit, path: rawPath)
+    let rawComponents = rawURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+    try require(rawComponents?.host == "raw.githubusercontent.com" && rawComponents?.scheme == "https",
+                "public GitHub files use the HTTPS raw origin")
+    try require(rawComponents?.path == "/owner/repo/\(commit)/\(rawPath)" && rawComponents?.query == nil && rawComponents?.fragment == nil,
+                "public GitHub files are commit-pinned and quoted as literal paths")
+    try require(MobileConnectionSettings.githubPublicSourceURL(repository: "owner/repo", commit: "main", path: rawPath) == nil,
+                "public source URL does not permit a mutable ref")
     let file = try MobileWorkspaceTools.create("Sources/a.swift", directory: false, in: root)
     try "before".write(to: file, atomically: true, encoding: .utf8)
     for path in ["../escape", "/escape", "Sources/../../escape", ".xtool/chat.json", "a//b"] {

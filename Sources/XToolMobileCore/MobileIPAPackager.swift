@@ -23,6 +23,7 @@ public struct MobileIPAConfiguration: Sendable {
     public let shortVersion: String
     public let buildVersion: String
     public let minimumOSVersion: String
+    public let generatesLaunchScreen: Bool
 
     public init(
         productName: String,
@@ -31,7 +32,8 @@ public struct MobileIPAConfiguration: Sendable {
         displayName: String,
         shortVersion: String = "0.3",
         buildVersion: String = "3",
-        minimumOSVersion: String = "16.0"
+        minimumOSVersion: String = "16.0",
+        generatesLaunchScreen: Bool = true
     ) {
         self.productName = productName
         self.executableName = executableName
@@ -40,6 +42,7 @@ public struct MobileIPAConfiguration: Sendable {
         self.shortVersion = shortVersion
         self.buildVersion = buildVersion
         self.minimumOSVersion = minimumOSVersion
+        self.generatesLaunchScreen = generatesLaunchScreen
     }
 }
 
@@ -150,7 +153,6 @@ public enum MobileIPAPackager {
             "LSRequiresIPhoneOS": true,
             "MinimumOSVersion": configuration.minimumOSVersion,
             "UIDeviceFamily": [1, 2],
-            "UILaunchScreen": [:] as [String: Any],
             "UISupportedInterfaceOrientations": [
                 "UIInterfaceOrientationPortrait",
                 "UIInterfaceOrientationLandscapeLeft",
@@ -164,6 +166,7 @@ public enum MobileIPAPackager {
             ],
         ]
 
+        if configuration.generatesLaunchScreen { plist["UILaunchScreen"] = [String: Any]() }
         plist.merge(additional) { _, custom in custom }
         plist["CFBundleExecutable"] = configuration.executableName
         plist["CFBundleIdentifier"] = configuration.bundleIdentifier

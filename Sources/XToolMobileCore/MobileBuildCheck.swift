@@ -28,6 +28,44 @@ public enum MobileBuildCheck {
         "xcassets", "checkouts", "packages-cache"
     ]
 
+    private static let bundleExtensions: Set<String> = [
+        "app", "appex", "bundle", "framework", "xcframework", "xcarchive",
+        "xcodeproj", "xcworkspace", "xcassets", "lproj", "playground", "playgroundbook", "swiftpm",
+    ]
+
+    private static let maximumFolderDepth = 4
+    private static let markerNames: Set<String> = [
+        MobileAppManifest.filename, "Package.swift", "Cargo.toml", "pubspec.yaml", "build.gradle",
+        "build.gradle.kts", "go.mod", "build.zig", "package.json", "pyproject.toml", "requirements.txt",
+        "main.lua", "CMakeLists.txt", "Makefile", "meson.build", "pom.xml", "deno.json",
+        "mix.exs", "Gemfile", "composer.json", "dune-project", "stack.yaml", "fpm.toml",
+    ]
+    private static let markerExtensions: Set<String> = ["xcodeproj", "xcworkspace", "csproj", "fsproj", "sln", "slnx"]
+
+    private static func isWorkspaceDirectory(_ name: String) -> Bool {
+        !name.hasPrefix(".") && !ignoredDirectories.contains(name.lowercased()) &&
+            !bundleExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    private static func isBuildMarker(_ name: String) -> Bool {
+        markerNames.contains(name) || markerExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    /// Filename-only hint for a GitHub tree; does not imply the target builds.
+    public static func isBuildMarkerPath(_ path: String) -> Bool {
+        let parts = path.split(separator: "/").map(String.init)
+        guard let filename = parts.last else { return false }
+        var parents = parts.dropLast()
+        if let bundle = parents.last,
+           (filename == "project.pbxproj" && (bundle as NSString).pathExtension.lowercased() == "xcodeproj") ||
+           (filename == "contents.xcworkspacedata" && (bundle as NSString).pathExtension.lowercased() == "xcworkspace") {
+            parents = parents.dropLast()
+        } else if !isBuildMarker(filename) {
+            return false
+        }
+        return parents.count <= maximumFolderDepth && parents.allSatisfy(isWorkspaceDirectory)
+    }
+
     public static func summary(in root: URL) -> String {
         assess(root, relativePath: ".").summary
     }
@@ -49,12 +87,12 @@ public enum MobileBuildCheck {
                     results.append(result)
                 }
             }
-            guard level < 4, queue.count < 256 else { continue }
+            guard level < maximumFolderDepth, queue.count < 256 else { continue }
             let children = directoryChildren(in: dir).sorted { $0.lastPathComponent < $1.lastPathComponent }
             for child in children {
                 guard queue.count < 256 else { break }
                 let name = child.lastPathComponent
-                guard child.pathExtension.isEmpty, !ignoredDirectories.contains(name.lowercased()),
+                guard isWorkspaceDirectory(name),
                       let flags = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
                       flags.isDirectory == true, flags.isSymbolicLink != true,
                       child.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root.path + "/") else { continue }
@@ -70,17 +108,8 @@ public enum MobileBuildCheck {
     }
 
     private static func buildNames(in root: URL) -> Set<String> {
-        let fixed: Set<String> = [
-            MobileAppManifest.filename, "Package.swift", "Cargo.toml", "pubspec.yaml", "build.gradle",
-            "build.gradle.kts", "go.mod", "build.zig", "package.json", "pyproject.toml", "requirements.txt",
-            "main.lua", "CMakeLists.txt", "Makefile", "meson.build", "pom.xml", "deno.json",
-            "mix.exs", "Gemfile", "composer.json", "dune-project", "stack.yaml", "fpm.toml"
-        ]
-        return Set(directoryChildren(in: root).lazy
-            .filter { file in
-                let e = file.pathExtension.lowercased()
-                return fixed.contains(file.lastPathComponent) || ["xcodeproj", "xcworkspace", "csproj", "fsproj", "sln", "slnx"].contains(e)
-            }
+        Set(directoryChildren(in: root).lazy
+            .filter { isBuildMarker($0.lastPathComponent) }
             .filter {
                 ((try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false)
             }

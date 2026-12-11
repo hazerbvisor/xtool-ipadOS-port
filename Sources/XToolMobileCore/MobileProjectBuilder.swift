@@ -422,7 +422,7 @@ public enum MobileProjectBuilder {
             }
 
             let ipa = work.appendingPathComponent("\(manifest.name)-unsigned.ipa")
-            let extraPlist: [String: Any]
+            var extraPlist = manifest.xcodeInfoPlist?.values ?? [:]
             if let path = manifest.infoPlist {
                 guard let dict = try PropertyListSerialization.propertyList(
                     from: Data(contentsOf: input(path)),
@@ -432,9 +432,7 @@ public enum MobileProjectBuilder {
                         "Info.plist must contain a dictionary"
                     )
                 }
-                extraPlist = dict
-            } else {
-                extraPlist = [:]
+                extraPlist.merge(dict) { _, custom in custom }
             }
 
             try stage("Packaging unsigned IPA")
@@ -451,7 +449,8 @@ public enum MobileProjectBuilder {
                     displayName: manifest.name,
                     shortVersion: manifest.shortVersion ?? "1.0",
                     buildVersion: manifest.buildVersion ?? "1",
-                    minimumOSVersion: manifest.deploymentTarget
+                    minimumOSVersion: manifest.deploymentTarget,
+                    generatesLaunchScreen: manifest.xcodeInfoPlist?.generateLaunchScreen ?? true
                 ),
                 additionalFiles: files,
                 additionalInfoPlist: extraPlist,

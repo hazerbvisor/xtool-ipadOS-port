@@ -64,14 +64,17 @@ enum MobileXcodeProject {
         guard let deployment = s["IPHONEOS_DEPLOYMENT_TARGET"], !hasVariable(deployment) else {
             throw invalid("Set an explicit iOS deployment target of 16.0 or newer.")
         }
+        let supportedPlatforms = (s["SUPPORTED_PLATFORMS"] ?? "iphoneos")
+            .split(whereSeparator: \.isWhitespace)
         guard (s["SDKROOT"] ?? "iphoneos") == "iphoneos",
-              !((s["SUPPORTED_PLATFORMS"] ?? "iphoneos").contains("macosx")) else {
+              supportedPlatforms.contains("iphoneos"), !supportedPlatforms.contains("macosx") else {
             throw invalid("The target must use the iPhoneOS SDK; mixed macOS projects need an explicit manifest.")
         }
         let defaultInfoSettings: Set<String> = [
             "INFOPLIST_KEY_UIApplicationSceneManifest_Generation", "INFOPLIST_KEY_UILaunchScreen_Generation",
             "INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents", "INFOPLIST_KEY_UISupportedInterfaceOrientations",
-            "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone", "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad"
+            "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone", "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad",
+            "INFOPLIST_KEY_UIRequiresFullScreen",
         ]
         for (key, value) in s where !value.isEmpty {
             if (key.hasPrefix("INFOPLIST_KEY_") && !defaultInfoSettings.contains(key)) ||
@@ -146,6 +149,7 @@ enum MobileXcodeProject {
             }
             for member in (phase["files"] as? [String] ?? []) {
                 let file = try at(member)
+                guard try appliesToIPhoneOS(file) else { continue }
                 guard (file["settings"] as? Record ?? [:]).isEmpty,
                       let fileID = file["fileRef"] as? String else {
                     throw invalid("Unsupported per-file Xcode settings or dependency reference.")
@@ -216,10 +220,74 @@ enum MobileXcodeProject {
                 resources[key].map { .init(path: $0, destination: URL(fileURLWithPath: $0).lastPathComponent) }
             },
             frameworks: frameworks.sorted(),
+            xcodeInfoPlist: try infoPlistSettings(s),
             shortVersion: try literalVersion(s["MARKETING_VERSION"], name: "MARKETING_VERSION"),
             buildVersion: try literalVersion(s["CURRENT_PROJECT_VERSION"], name: "CURRENT_PROJECT_VERSION"))
         _ = try manifest.allOrderedTargets()
         return manifest
+    }
+
+    private static func appliesToIPhoneOS(_ file: Record) throws -> Bool {
+        var platforms: [String] = []
+        if let single = file["platformFilter"] {
+            guard let value = single as? String, !value.isEmpty else {
+                throw invalid("Invalid Xcode platformFilter.")
+            }
+            platforms.append(value)
+        }
+        if let multi = file["platformFilters"] {
+            guard let values = multi as? [String] else {
+                throw invalid("Invalid Xcode platformFilters.")
+            }
+            platforms += values
+        }
+        let known: Set<String> = ["ios", "maccatalyst", "macos", "osx", "watchos", "tvos", "visionos", "xros", "driverkit"]
+        guard platforms.allSatisfy(known.contains) else {
+            throw invalid("Unsupported Xcode platform filter: \(platforms.joined(separator: ", ")).")
+        }
+        return platforms.isEmpty || platforms.contains("ios")
+    }
+
+    private static func infoPlistSettings(_ settings: [String: String]) throws -> MobileAppManifest.XcodeInfoPlist {
+        func orientations(_ key: String) throws -> [MobileAppManifest.XcodeInfoPlist.Orientation]? {
+            guard let raw = settings[key], !raw.isEmpty else { return nil }
+            return try raw.split(whereSeparator: \.isWhitespace).map { value in
+                guard let orientation = MobileAppManifest.XcodeInfoPlist.Orientation(rawValue: String(value)) else {
+                    throw invalid("Unsupported Xcode orientation in \(key): \(value).")
+                }
+                return orientation
+            }
+        }
+        func boolean(_ key: String) throws -> Bool? {
+            guard let raw = settings[key], !raw.isEmpty else { return nil }
+            switch raw.uppercased() {
+            case "YES", "TRUE", "1": return true
+            case "NO", "FALSE", "0": return false
+            default: throw invalid("Expected a literal Boolean for \(key).")
+            }
+        }
+        let deviceFamilies: [Int]?
+        if let raw = settings["TARGETED_DEVICE_FAMILY"], !raw.isEmpty {
+            let parts = raw.split { $0 == "," || $0.isWhitespace }
+            let parsed = parts.compactMap { Int($0) }
+            guard !parsed.isEmpty, parsed.count == parts.count,
+                  parsed.allSatisfy({ $0 == 1 || $0 == 2 }), Set(parsed).count == parsed.count else {
+                throw invalid("Only literal iPhone (1) and iPad (2) device families are supported.")
+            }
+            deviceFamilies = parsed
+        } else {
+            deviceFamilies = nil
+        }
+        return .init(
+            deviceFamilies: deviceFamilies,
+            orientations: try orientations("INFOPLIST_KEY_UISupportedInterfaceOrientations"),
+            phoneOrientations: try orientations("INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone"),
+            padOrientations: try orientations("INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad"),
+            indirectInputEvents: try boolean("INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents"),
+            generateSceneManifest: try boolean("INFOPLIST_KEY_UIApplicationSceneManifest_Generation"),
+            generateLaunchScreen: try boolean("INFOPLIST_KEY_UILaunchScreen_Generation"),
+            requiresFullScreen: try boolean("INFOPLIST_KEY_UIRequiresFullScreen")
+        )
     }
 
     private static func settings(project: Record, target: Record, objects: [String: Record]) throws -> [String: String] {

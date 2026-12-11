@@ -26,7 +26,10 @@ enum IDESecretStore {
             kSecAttrAccount as String: account,
         ]
         if value.isEmpty {
-            SecItemDelete(query as CFDictionary)
+            let result = SecItemDelete(query as CFDictionary)
+            guard result == errSecSuccess || result == errSecItemNotFound else {
+                throw MobileProjectBuildError.invalid("Could not remove credential from Keychain (\(result))")
+            }
             return
         }
         let attributes: [String: Any] = [
@@ -45,6 +48,27 @@ enum IDESecretStore {
     }
 }
 
+/// Prevent a public raw response from downloading more than its Git tree entry
+/// advertised (for example if GitHub serves Git LFS content instead of a pointer).
+private final class IDEGitHubRawDownloadLimit: NSObject, URLSessionDownloadDelegate {
+    private let expectedSize: Int64
+
+    init(expectedSize: Int) {
+        self.expectedSize = Int64(expectedSize)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > expectedSize || totalBytesExpectedToWrite > expectedSize {
+            downloadTask.cancel()
+        }
+    }
+}
+
 @MainActor
 final class IDEGitHubClient: ObservableObject {
     @Published var status = "Public repositories are ready to import."
@@ -59,6 +83,13 @@ final class IDEGitHubClient: ObservableObject {
     private var restored = false
     private var token = IDESecretStore.read("github")
     private var operation: Task<Void, Never>?
+    private let publicBlobSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        return URLSession(configuration: configuration)
+    }()
 
     struct Baseline: Codable, Hashable {
         let sha: String
@@ -263,6 +294,7 @@ final class IDEGitHubClient: ObservableObject {
             try IDESecretStore.save("", account: "github")
             token = ""
             account = ""
+            credentialWarning = ""
             status = "Signed out"
         } catch {
             lastError = String(describing: error)
@@ -276,6 +308,70 @@ final class IDEGitHubClient: ObservableObject {
         let branch: String
         let commit: String
         let entries: [[String: Any]]
+        let publicRepository: String?
+    }
+
+    private struct RemoteBlob {
+        let sha: String
+        let mode: String
+        let size: Int
+    }
+
+    private static func matchesGitBlob(_ data: Data, _ entry: RemoteBlob) -> Bool {
+        guard data.count == entry.size else { return false }
+        let header = Data("blob \(data.count)\0".utf8)
+        if entry.sha.utf8.count == 40 {
+            var hasher = Insecure.SHA1()
+            hasher.update(data: header)
+            hasher.update(data: data)
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined() == entry.sha.lowercased()
+        }
+        if entry.sha.utf8.count == 64 {
+            var hasher = SHA256()
+            hasher.update(data: header)
+            hasher.update(data: data)
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined() == entry.sha.lowercased()
+        }
+        return false
+    }
+
+    private func publicBlob(_ entry: RemoteBlob, path: String, snapshot: RepositoryTree) async throws -> Data? {
+        guard token.isEmpty, let repository = snapshot.publicRepository,
+              let url = MobileConnectionSettings.githubPublicSourceURL(
+                repository: repository, commit: snapshot.commit, path: path
+              ) else { return nil }
+        // Raw content is served without using the unauthenticated REST quota.
+        // Use a separate, credential-free session and never forward the token.
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (temporaryURL, response) = try await publicBlobSession.download(
+            for: request, delegate: IDEGitHubRawDownloadLimit(expectedSize: entry.size)
+        )
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.scheme == "https", http.url?.host == "raw.githubusercontent.com",
+              try temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize == entry.size else {
+            return nil
+        }
+        let data = try Data(contentsOf: temporaryURL)
+        return Self.matchesGitBlob(data, entry) ? data : nil
+    }
+
+    private func snapshotBlob(_ entry: RemoteBlob, path: String, snapshot: RepositoryTree) async throws -> Data {
+        // Some raw responses can differ from the actual Git blob, e.g. Git LFS.
+        // Use the blob API only when the raw response cannot supply exact bytes.
+        if let raw = try? await publicBlob(entry, path: path, snapshot: snapshot) { return raw }
+        try Task.checkCancellation()
+        let blob = try await api(snapshot.prefix + "/git/blobs/" + component(entry.sha))
+        guard blob["encoding"] as? String == "base64",
+              let content = blob["content"] as? String,
+              let data = Data(base64Encoded: content, options: .ignoreUnknownCharacters),
+              Self.matchesGitBlob(data, entry) else {
+            throw MobileProjectBuildError.invalid("GitHub blob did not match the selected commit: \(path)")
+        }
+        return data
     }
 
     private func repositoryTree(_ input: String, branch requestedBranch: String) async throws -> RepositoryTree {
@@ -314,7 +410,9 @@ final class IDEGitHubClient: ObservableObject {
             throw MobileProjectBuildError.invalid("Repository tree is too large for snapshot import")
         }
         return RepositoryTree(repository: repository, prefix: prefix, branch: branch, commit: commitSHA,
-                              entries: treeEntries.filter { $0["type"] as? String != "tree" })
+                              entries: treeEntries.filter { $0["type"] as? String != "tree" },
+                              publicRepository: repo["private"] as? Bool == false
+                                  ? (repo["full_name"] as? String ?? parts.joined(separator: "/")) : nil)
     }
 
     func inspect(repository: String, branch: String) {
@@ -329,12 +427,7 @@ final class IDEGitHubClient: ObservableObject {
                 let tree = try await repositoryTree(repository, branch: branch)
                 try Task.checkCancellation()
                 let paths = tree.entries.compactMap { $0["path"] as? String }
-                let recognized = paths.filter {
-                    $0 == "Cargo.toml" || $0 == "Package.swift" ||
-                    $0 == "go.mod" || $0 == "build.zig" || $0 == "pubspec.yaml" ||
-                    $0 == "package.json" || $0 == "xtool-mobile.json" ||
-                    $0.hasSuffix(".xcodeproj/project.pbxproj")
-                }
+                let recognized = paths.filter(MobileBuildCheck.isBuildMarkerPath)
                 let hints = recognized.prefix(5).joined(separator: ", ")
                 let nonregular = tree.entries.filter { !["100644", "100755"].contains($0["mode"] as? String ?? "") }.count
                 let total = tree.entries.reduce(0) { sum, entry in
@@ -365,7 +458,7 @@ final class IDEGitHubClient: ObservableObject {
     /// conflicts when a remotely changed path has also changed locally.
     func synchronize(repository input: String, branch requestedBranch: String, root: URL) async throws {
         let snapshot = try await repositoryTree(input, branch: requestedBranch)
-        let repository = snapshot.repository, prefix = snapshot.prefix, branch = snapshot.branch
+        let repository = snapshot.repository, branch = snapshot.branch
         let commitSHA = snapshot.commit, entries = snapshot.entries
         let oversizedPaths = Set(
             entries.compactMap { entry -> String? in
@@ -392,18 +485,19 @@ final class IDEGitHubClient: ObservableObject {
         }
         let baseline = previous?.files ?? [:]
 
-        var remote: [String: (sha: String, mode: String)] = [:]
+        var remote: [String: RemoteBlob] = [:]
         for entry in entries {
             guard let path = entry["path"] as? String,
                   let blob = entry["sha"] as? String,
-                  let mode = entry["mode"] as? String else {
+                  let mode = entry["mode"] as? String,
+                  let size = entry["size"] as? Int, size >= 0 else {
                 throw MobileProjectBuildError.invalid("Malformed repository entry")
             }
             _ = try MobileWorkspaceTools.destination(path, in: root)
             guard !remote.keys.contains(where: { $0.lowercased() == path.lowercased() }) else {
                 throw MobileProjectBuildError.invalid("Repository has colliding paths: \(path)")
             }
-            remote[path] = (blob, mode)
+            remote[path] = RemoteBlob(sha: blob, mode: mode, size: size)
         }
 
         let changed = Set(remote.keys)
@@ -454,19 +548,14 @@ final class IDEGitHubClient: ObservableObject {
                 next.removeValue(forKey: path)
                 continue
             }
-            let blob = try await api(prefix + "/git/blobs/" + component(entry.sha))
-            guard blob["encoding"] as? String == "base64",
-                  let content = blob["content"] as? String,
-                  let data = Data(base64Encoded: content, options: .ignoreUnknownCharacters),
-                  data.count <= 20_000_000 else {
-                throw MobileProjectBuildError.invalid("Unsupported or oversized blob: \(path)")
-            }
+            let data = try await snapshotBlob(entry, path: path, snapshot: snapshot)
             let staged = try MobileWorkspaceTools.destination(path, in: stage)
             try fm.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: staged)
             next[path] = Baseline(sha: entry.sha, hash: Self.hash(data), mode: entry.mode)
         }
 
+        try Task.checkCancellation()
         for path in changed {
             guard try matchesBaseline(path) else {
                 throw MobileProjectBuildError.invalid("File changed while downloading: \(path)")

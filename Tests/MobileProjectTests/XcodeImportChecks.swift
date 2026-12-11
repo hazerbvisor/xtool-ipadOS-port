@@ -14,6 +14,8 @@ enum XcodeImportChecks {
         try Data("import SwiftUI\n@main struct Hello: App { var body: some Scene { WindowGroup { Text(\"Hi\") } } }\n".utf8)
             .write(to: root.appendingPathComponent("App/Hello.swift"))
         try Data("{\"hello\":true}\n".utf8).write(to: root.appendingPathComponent("App/message.json"))
+        try Data("let catalystOnly = true\n".utf8).write(to: root.appendingPathComponent("App/Catalyst.swift"))
+        try Data("Catalyst resource\n".utf8).write(to: root.appendingPathComponent("App/catalyst.txt"))
         let fixture = """
         // !$*UTF8*$!
         {
@@ -22,15 +24,19 @@ enum XcodeImportChecks {
           objects = {
             PROJECT = { isa = PBXProject; targets = (APP,); buildConfigurationList = PCL; mainGroup = MAIN; };
             MAIN = { isa = PBXGroup; sourceTree = "<group>"; children = (GROUP,); };
-            GROUP = { isa = PBXGroup; path = App; sourceTree = "<group>"; children = (SWIFT, JSON,); };
+            GROUP = { isa = PBXGroup; path = App; sourceTree = "<group>"; children = (SWIFT, JSON, CAT_SWIFT, CAT_TEXT,); };
             SWIFT = { isa = PBXFileReference; path = Hello.swift; sourceTree = "<group>"; };
             JSON = { isa = PBXFileReference; path = message.json; sourceTree = "<group>"; };
+            CAT_SWIFT = { isa = PBXFileReference; path = Catalyst.swift; sourceTree = "<group>"; };
+            CAT_TEXT = { isa = PBXFileReference; path = catalyst.txt; sourceTree = "<group>"; };
             APP = { isa = PBXNativeTarget; name = Hello; productType = "com.apple.product-type.application";
                     buildConfigurationList = TCL; buildPhases = (SOURCES, RESOURCES,); dependencies = (); };
-            SOURCES = { isa = PBXSourcesBuildPhase; files = (S1,); };
-            RESOURCES = { isa = PBXResourcesBuildPhase; files = (R1,); };
-            S1 = { isa = PBXBuildFile; fileRef = SWIFT; };
+            SOURCES = { isa = PBXSourcesBuildPhase; files = (S1, S2,); };
+            RESOURCES = { isa = PBXResourcesBuildPhase; files = (R1, R2,); };
+            S1 = { isa = PBXBuildFile; fileRef = SWIFT; platformFilters = (ios, maccatalyst,); };
+            S2 = { isa = PBXBuildFile; fileRef = CAT_SWIFT; platformFilter = maccatalyst; };
             R1 = { isa = PBXBuildFile; fileRef = JSON; };
+            R2 = { isa = PBXBuildFile; fileRef = CAT_TEXT; platformFilters = (macos, maccatalyst,); };
             PCL = { isa = XCConfigurationList; buildConfigurations = (P_REL,); defaultConfigurationName = Release; };
             TCL = { isa = XCConfigurationList; buildConfigurations = (T_REL,); defaultConfigurationName = Release; };
             P_REL = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; }; };
@@ -38,6 +44,12 @@ enum XcodeImportChecks {
                 PRODUCT_BUNDLE_IDENTIFIER = org.example.hello; SWIFT_VERSION = 5.0; MARKETING_VERSION = 1.2;
                 CURRENT_PROJECT_VERSION = 7; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) LOCAL";
                 GENERATE_INFOPLIST_FILE = YES;
+                TARGETED_DEVICE_FAMILY = 2;
+                INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationLandscapeLeft;
+                INFOPLIST_KEY_UIRequiresFullScreen = YES;
+                INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = NO;
+                INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+                INFOPLIST_KEY_UILaunchScreen_Generation = NO;
               }; };
           };
           rootObject = PROJECT;
@@ -62,7 +74,9 @@ enum XcodeImportChecks {
         try check(manifest.bundleIdentifier == "org.example.hello", "bundle identifier propagated")
         try check(manifest.targets.first?.sources == ["App/Hello.swift"], "group-relative source mapped")
         try check(manifest.targets.first?.swiftFlags == ["-swift-version", "5", "-D", "LOCAL"], "compiler mode and conditions")
-        try check(manifest.resources?.first?.destination == "message.json", "resource copied under its basename")
+        try check(manifest.resources?.map(\.destination) == ["message.json"], "only iOS resources, copied under their basenames")
+        try check(manifest.xcodeInfoPlist?.deviceFamilies == [2], "targeted device family propagated")
+        try check(manifest.xcodeInfoPlist?.padOrientations == [.landscapeLeft], "device-specific orientations propagated")
         try check(MobileBuildCheck.summary(in: root).hasPrefix("On iPad"), "Xcode readiness shown")
         try check(!fm.fileExists(atPath: root.appendingPathComponent(MobileAppManifest.filename).path), "no manifest written")
         try expectBlock(fixture.replacingOccurrences(of: "path = Hello.swift", with: "path = ../Hello.swift"), "leaves the project")
@@ -71,6 +85,10 @@ enum XcodeImportChecks {
         try expectBlock(fixture.replacingOccurrences(of: "targets = (APP,)", with: "targets = (APP, TESTS,)"), "exactly one")
         try expectBlock(fixture.replacingOccurrences(of: "GENERATE_INFOPLIST_FILE = YES;",
             with: "GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_NSCameraUsageDescription = Camera;"), "NSCameraUsageDescription")
+        try expectBlock(fixture.replacingOccurrences(of: "platformFilter = maccatalyst", with: "platformFilter = unknown"), "Unsupported Xcode platform filter")
+        try expectBlock(fixture.replacingOccurrences(of: "TARGETED_DEVICE_FAMILY = 2", with: "TARGETED_DEVICE_FAMILY = 3"), "device families")
+        try fm.removeItem(at: root.appendingPathComponent("App/Catalyst.swift"))
+        try fm.removeItem(at: root.appendingPathComponent("App/catalyst.txt"))
         let synced = fixture
             .replacingOccurrences(of: "GROUP = { isa = PBXGroup;", with: "GROUP = { isa = PBXFileSystemSynchronizedRootGroup;")
             .replacingOccurrences(of: "buildPhases = (SOURCES, RESOURCES,);", with: "buildPhases = (); fileSystemSynchronizedGroups = (GROUP,);")
