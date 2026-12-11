@@ -203,7 +203,7 @@ private struct MobileIDEView: View {
                 }
                 .frame(width: 32, height: 32)
             }
-            .disabled(toolchain == nil || compilerEngine == nil || isBuilding)
+            .disabled(toolchain == nil || compilerEngine == nil || isBuilding || scanningBuildRoutes)
             .keyboardShortcut("b", modifiers: .command)
             .help("Build Project and Export Unsigned IPA (⌘B)")
 
@@ -213,7 +213,7 @@ private struct MobileIDEView: View {
                 Image(systemName: "square.and.arrow.down")
                     .frame(width: 30, height: 30)
             }
-            .disabled(activeDocument == nil || activeDocument?.isDirty != true)
+            .disabled(activeDocument == nil || activeDocument?.isDirty != true || isBuilding)
             .keyboardShortcut("s", modifiers: .command)
             .help("Save (⌘S)")
 
@@ -377,6 +377,7 @@ private struct MobileIDEView: View {
                                 .accessibilityLabel("Build Check: " + buildCheck)
                                 .contextMenu {
                                     Button("Refresh Build Check") { checkBuildRoutes(for: project.root) }
+                                        .disabled(isBuilding || scanningBuildRoutes)
                                 }
                             if buildRoutes.count > 1 {
                                 Menu {
@@ -395,7 +396,7 @@ private struct MobileIDEView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 9)
                                 .padding(.bottom, 5)
-                                .disabled(isBuilding)
+                                .disabled(isBuilding || scanningBuildRoutes)
                             }
                         }
 
@@ -643,7 +644,7 @@ private struct MobileIDEView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.borderedProminent)
-        .disabled(project == nil || !nativePipelineReady || isBuilding || selectedLocalRoute == nil)
+        .disabled(project == nil || !nativePipelineReady || isBuilding || scanningBuildRoutes)
 
         if let latestIPA {
             ShareLink(item: latestIPA) {
@@ -661,7 +662,7 @@ private struct MobileIDEView: View {
         if isBuildingProject {
             Button("Cancel After Current Step") {
                 projectBuildProgress?.cancel()
-                appendLog("Cancellation requested; waiting for the native compiler call to return.")
+                appendLog("Cancellation requested; the current step will finish before stopping.")
             }
         }
         Divider()
@@ -708,6 +709,7 @@ private struct MobileIDEView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.bordered)
+        .disabled(isBuilding)
     }
 
     private func inspectorHeading(_ title: String) -> some View {
@@ -824,6 +826,7 @@ private struct MobileIDEView: View {
                         toolchain = runtime
                         toolchainSource = "Managed runtime"
                         helloPlan = nil
+                        latestIPA = nil
                         appendLog("Managed SDK active: \(sdkDisplayName(runtime))")
                     } else {
                         appendLog("Managed SDK saved. Builds still use the external SDK selected from Files.")
@@ -907,12 +910,32 @@ private struct MobileIDEView: View {
         editorCommand = IDEEditorCommand(action: .jump(line, column))
     }
     private func saveAllDocuments() throws {
+        try saveAllDocuments(refreshingBuildCheck: true)
+    }
+
+    private func saveAllDocuments(refreshingBuildCheck: Bool) throws {
         guard !isBuilding else { throw MobileProjectBuildError.invalid("Wait for the current build before modifying project files") }
+        var wroteBuildInput = false
+        defer {
+            if refreshingBuildCheck && wroteBuildInput, let project { checkBuildRoutes(for: project.root) }
+        }
         for index in documents.indices where documents[index].isDirty {
-            try documents[index].text.write(to: documents[index].url, atomically: true, encoding: .utf8)
-            documents[index].isDirty = false
+            try saveDocument(at: index)
+            wroteBuildInput = wroteBuildInput || affectsBuildCheck(documents[index].url)
         }
     }
+
+    private func saveDocument(at index: Int) throws {
+        guard !isBuilding else { throw MobileProjectBuildError.invalid("Wait for the current build before modifying project files") }
+        try documents[index].text.write(to: documents[index].url, atomically: true, encoding: .utf8)
+        documents[index].isDirty = false
+    }
+
+    private func affectsBuildCheck(_ url: URL) -> Bool {
+        url.lastPathComponent == MobileAppManifest.filename
+            || url.pathComponents.contains { $0.lowercased().hasSuffix(".xcodeproj") }
+    }
+
     private func refreshFilesAfterMutation() {
         guard let project else { return }
         navigatorEntries = IDEWorkspaceScanner.scan(root: project.root, maxDepth: 15)
@@ -925,6 +948,7 @@ private struct MobileIDEView: View {
         if !documents.contains(where: { $0.id == secondDocumentID }) { secondDocumentID = documents.first?.id }
         diagnostics = []
         refreshCompletionSymbols()
+        checkBuildRoutes(for: project.root)
     }
     private func refreshCompletionSymbols() {
         guard let root = project?.root else { completionSymbols = []; return }
@@ -1057,10 +1081,10 @@ private struct MobileIDEView: View {
         guard let activeDocumentID,
               let index = documents.firstIndex(where: { $0.id == activeDocumentID }) else { return }
         do {
-            try documents[index].text.write(to: documents[index].url, atomically: true, encoding: .utf8)
-            documents[index].isDirty = false
+            try saveDocument(at: index)
             appendLog("editor: saved \(documents[index].title)")
             refreshCompletionSymbols()
+            if affectsBuildCheck(documents[index].url), let project { checkBuildRoutes(for: project.root) }
         } catch {
             appendLog("editor: save failed: \(error)")
         }
@@ -1069,8 +1093,10 @@ private struct MobileIDEView: View {
     private func closeDocument(_ id: URL) {
         guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
         if documents[index].isDirty {
-            do { try documents[index].text.write(to: documents[index].url, atomically: true, encoding: .utf8) }
-            catch { appendLog("Could not save before closing: \(error)"); return }
+            do {
+                try saveDocument(at: index)
+                if affectsBuildCheck(id), let project { checkBuildRoutes(for: project.root) }
+            } catch { appendLog("Could not save before closing: \(error)"); return }
         }
         documents.remove(at: index)
         if secondDocumentID == id { secondDocumentID = documents.first?.id }
@@ -1109,12 +1135,8 @@ private struct MobileIDEView: View {
         } catch { appendLog("Could not create example: \(error)") }
     }
 
-    private var selectedLocalRoute: MobileBuildCheck.Entry? {
-        guard !scanningBuildRoutes else { return nil }
-        return buildRoutes.first { $0.root == selectedBuildRoot && $0.permitsLocalBuild }
-    }
-
     private func selectBuildRoute(_ entry: MobileBuildCheck.Entry) {
+        if selectedBuildRoot != entry.root { latestIPA = nil }
         selectedBuildRoot = entry.root
         let notices = entry.hostConfigs.joined(separator: " ")
         let suffix = notices.isEmpty ? "" : " " + notices
@@ -1123,49 +1145,68 @@ private struct MobileIDEView: View {
     }
 
     private func checkBuildRoutes(for root: URL) {
+        Task { await scanBuildRoutes(for: root) }
+    }
+
+    @discardableResult
+    private func scanBuildRoutes(for root: URL) async -> MobileBuildCheck.Entry? {
+        guard project?.root == root else { return nil }
         let scan = UUID()
         buildScan = scan
         let priorSelection = selectedBuildRoot
         scanningBuildRoutes = true
         buildCheck = "Checking this workspace without running build scripts…"
-        Task {
-            let routes = await Task.detached(priority: .utility) {
-                MobileBuildCheck.discover(in: root)
-            }.value
-            guard buildScan == scan, project?.root == root else { return }
-            scanningBuildRoutes = false
-            buildRoutes = routes
-            let local = routes.filter(\.permitsLocalBuild)
-            let initial = routes.first(where: { $0.root == priorSelection }) ??
-                routes.first(where: { $0.relativePath == "." && $0.permitsLocalBuild }) ??
-                (local.count == 1 ? local.first : nil) ?? routes.first
-            if let initial { selectBuildRoute(initial) }
+        let routes = await Task.detached(priority: .utility) {
+            MobileBuildCheck.discover(in: root)
+        }.value
+        guard buildScan == scan, project?.root == root else { return nil }
+        scanningBuildRoutes = false
+        buildRoutes = routes
+        let local = routes.filter(\.permitsLocalBuild)
+        let initial = routes.first(where: { $0.root == priorSelection }) ??
+            routes.first(where: { $0.relativePath == "." && $0.permitsLocalBuild }) ??
+            (local.count == 1 ? local.first : nil) ?? routes.first
+        if let initial {
+            selectBuildRoute(initial)
+        } else {
+            selectedBuildRoot = nil
+            latestIPA = nil
+            buildCheck = "No build target found."
         }
+        return initial
     }
 
     private func buildProjectIPA() {
-        guard !isBuilding, !githubClient.busy, project != nil, let toolchain, let engine = compilerEngine else { return }
-        guard let route = selectedLocalRoute else { appendLog("No local build target. Check the Build Check details or choose another target."); return }
-        let project = MobileProject(root: route.root)
+        guard !isBuilding, !scanningBuildRoutes, !githubClient.busy, let root = project?.root,
+              let toolchain, let engine = compilerEngine else { return }
         do {
-            // Save every edited tab. A failed save must stop the build.
-            for index in documents.indices where documents[index].isDirty {
-                try documents[index].text.write(to: documents[index].url, atomically: true, encoding: .utf8)
-                documents[index].isDirty = false
-            }
-            // The detached builder loads and validates the manifest once.
-            // Resolving binary frameworks here could block the UI.
+            // Save first so discovery never blocks a build based on an older
+            // manifest or asks the builder to use a route that no longer exists.
+            try saveAllDocuments(refreshingBuildCheck: false)
             let output = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                 appropriateFor: nil, create: true).appendingPathComponent("Builds")
             let progress = MobileBuildProgress()
             projectBuildProgress = progress
             latestIPA = nil
-            diagnostics = []; buildPhase = "Preparing build"; completedSteps = 0; totalSteps = 1
+            diagnostics = []; buildPhase = "Checking build target"; completedSteps = 0; totalSteps = 1
             isBuildingProject = true
             consoleVisible = true
             selectedConsoleTab = .build
-            appendLog("Building \(project.name)…")
             Task {
+                defer {
+                    isBuildingProject = false
+                    projectBuildProgress = nil
+                }
+                let route = await scanBuildRoutes(for: root)
+                guard !progress.isCancelled else { appendLog("Build cancelled."); return }
+                guard let route, route.permitsLocalBuild else {
+                    appendLog("No local build target. Check the Build Check details or choose another target.")
+                    return
+                }
+                let project = MobileProject(root: route.root)
+                buildPhase = "Preparing build"
+                appendLog("Building \(project.name)…")
+                // The detached builder validates the manifest and build inputs.
                 let worker = Task.detached(priority: .userInitiated) {
                     defer { progress.finish() }
                     return try MobileProjectBuilder.build(project: project, toolchain: toolchain,
@@ -1184,11 +1225,13 @@ private struct MobileIDEView: View {
                 } catch is CancellationError {
                     appendLog("Build cancelled.")
                 } catch { appendLog("Project build failed: \(error)") }
-                isBuildingProject = false
-                projectBuildProgress = nil
                 recoverPreviousBuildLog(automaticallyPresent: false)
             }
-        } catch { appendLog("Cannot build project: \(error)") }
+        } catch {
+            // The save can fail after some tabs have already been written.
+            checkBuildRoutes(for: root)
+            appendLog("Cannot build project: \(error)")
+        }
     }
 
     // MARK: - Compiler/runtime discovery
@@ -1254,6 +1297,12 @@ private struct MobileIDEView: View {
         )
 
         let existing = PreparedToolchain(root: extractedRoot)
+        do {
+            try MobileManagedRuntime.recoverInterruptedUpdate(at: extractedRoot)
+        } catch {
+            appendLog("could not recover the previous runtime: \(error)")
+            return
+        }
         if (try? existing.validate()) != nil {
             toolchain = existing
             toolchainScopeURL = nil
@@ -1278,24 +1327,7 @@ private struct MobileIDEView: View {
         Task {
             do {
                 let selected = try await Task.detached(priority: .userInitiated) {
-                    let fileManager = FileManager.default
-                    try fileManager.createDirectory(
-                        at: applicationSupport,
-                        withIntermediateDirectories: true
-                    )
-
-                    if fileManager.fileExists(atPath: extractedRoot.path) {
-                        try fileManager.removeItem(at: extractedRoot)
-                    }
-
-                    try MobileRuntimeArchive.extractTar(
-                        at: archiveURL,
-                        to: applicationSupport
-                    )
-
-                    let selected = PreparedToolchain(root: extractedRoot)
-                    try selected.validate()
-                    return selected
+                    try MobileManagedRuntime.installBundledArchive(at: archiveURL, to: extractedRoot)
                 }.value
 
                 toolchain = selected
@@ -1363,6 +1395,7 @@ private struct MobileIDEView: View {
             toolchainScopeURL = scoped ? url : nil
             toolchainSource = "Files"
             helloPlan = nil
+            latestIPA = nil
             appendLog("external Darwin SDK tree: valid")
             appendLog("SDK: \(sdk.lastPathComponent)")
         } catch {

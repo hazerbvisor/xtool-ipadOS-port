@@ -8,6 +8,8 @@ cd "$ROOT"
   Sources/XToolMobileCore/MobileBuildBackend.swift \
   Sources/XToolMobileCore/MobileProject.swift \
   Sources/XToolMobileCore/PreparedToolchain.swift \
+  Sources/XToolMobileCore/MobileManagedRuntime.swift \
+  Sources/XToolMobileCore/RuntimeArchive.swift \
   Sources/XToolMobileCore/MobileSwiftSDKConfiguration.swift \
   Sources/XToolMobileCore/MobileBinaryFrameworkResolver.swift \
   Sources/XToolMobileCore/MobileAppProject.swift \
