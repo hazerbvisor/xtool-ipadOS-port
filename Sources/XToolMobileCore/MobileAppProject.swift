@@ -25,6 +25,9 @@ public struct MobileAppManifest: Codable, Sendable {
     public var binaryFrameworks: [BinaryFramework]?
     public var nativeArtifacts: [NativeArtifact]?
 
+    /// Only overrides explicitly changed in the on-device target editor.
+    var projectSettings: MobileTargetOverrides?
+
     /// Typed settings produced by the standalone .xcodeproj importer. The
     /// package defaults remain unchanged for projects using an explicit plist.
     struct XcodeInfoPlist: Codable, Sendable {

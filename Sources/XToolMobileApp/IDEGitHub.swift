@@ -75,7 +75,14 @@ final class IDEGitHubClient: ObservableObject {
     @Published var lastError = ""
     @Published var credentialWarning = ""
     @Published var busy = false
-    @Published var repositoryPreview = ""
+    @Published private(set) var repositoryPreview = ""
+    @Published private(set) var candidates: [MobileGitHubSnapshot.Candidate] = []
+    @Published private(set) var browsedBranches: [String] = []
+    @Published private(set) var reviewedChanges: [IDEGitChange] = []
+    @Published private(set) var displayedDiff: IDEGitDiff?
+    @Published private(set) var draftCommit: IDEGitDraft?
+    @Published private(set) var isPublishingRef = false
+    private var preview: RepositoryTree?
     @Published var userCode = ""
     @Published var verificationURL: URL?
     @Published var account = ""
@@ -91,26 +98,30 @@ final class IDEGitHubClient: ObservableObject {
         return URLSession(configuration: configuration)
     }()
 
-    struct Baseline: Codable, Hashable {
+    struct Baseline: Codable, Hashable, Sendable {
         let sha: String
         let hash: String
         // Missing on snapshots written before executable-bit tracking.
         let mode: String?
+        var byteCount: Int? = nil
     }
 
-    struct Checkout: Codable, Hashable {
+    struct Checkout: Codable, Hashable, Sendable {
         let repository: String
         let branch: String
         let commit: String
         let files: [String: Baseline]
+        var scope: MobileGitHubSnapshot.Scope? = nil
     }
 
     static func checkout(in root: URL) -> Checkout? {
-        (try? Data(contentsOf: root.appendingPathComponent(".xtool/github.json")))
-            .flatMap { try? JSONDecoder().decode(Checkout.self, from: $0) }
+        guard let url = try? metadataFile("github.json", in: root),
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= 8_388_608, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Checkout.self, from: data)
     }
 
-    static func hash(_ data: Data) -> String {
+    nonisolated static func hash(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -118,8 +129,19 @@ final class IDEGitHubClient: ObservableObject {
         value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
     }
 
-    private func api(_ path: String) async throws -> [String: Any] {
-        var request = URLRequest(url: URL(string: "https://api.github.com/" + path)!)
+    private func apiJSON(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Any {
+        guard let url = URL(string: "https://api.github.com/" + path) else {
+            throw MobileProjectBuildError.invalid("Invalid GitHub request.")
+        }
+        if method != "GET" && token.isEmpty {
+            throw MobileProjectBuildError.invalid("Connect a token with Contents read/write to push.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
         request.timeoutInterval = 30
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -129,6 +151,9 @@ final class IDEGitHubClient: ObservableObject {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let http = response as? HTTPURLResponse
+            if method != "GET", let code = http?.statusCode, [409, 422].contains(code) {
+                throw MobileProjectBuildError.invalid("GitHub refused the change (HTTP \(code)). Check the remote branch and its permissions; no force push is attempted.")
+            }
             throw MobileProjectBuildError.invalid(
                 MobileConnectionSettings.githubFailure(
                     status: http?.statusCode ?? 0,
@@ -136,7 +161,11 @@ final class IDEGitHubClient: ObservableObject {
                 )
             )
         }
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return try JSONSerialization.jsonObject(with: data)
+    }
+
+    private func api(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> [String: Any] {
+        guard let object = try await apiJSON(path, method: method, body: body) as? [String: Any] else {
             throw MobileProjectBuildError.invalid("Unexpected GitHub response")
         }
         return object
@@ -274,6 +303,7 @@ final class IDEGitHubClient: ObservableObject {
     }
 
     func cancel() {
+        guard !isPublishingRef else { return }
         operation?.cancel()
     }
 
@@ -307,15 +337,12 @@ final class IDEGitHubClient: ObservableObject {
         let prefix: String
         let branch: String
         let commit: String
-        let entries: [[String: Any]]
+        let treeSHA: String
+        let entries: [RemoteBlob]
         let publicRepository: String?
     }
 
-    private struct RemoteBlob {
-        let sha: String
-        let mode: String
-        let size: Int
-    }
+    private typealias RemoteBlob = MobileGitHubSnapshot.Blob
 
     private static func matchesGitBlob(_ data: Data, _ entry: RemoteBlob) -> Bool {
         guard data.count == entry.size else { return false }
@@ -374,130 +401,124 @@ final class IDEGitHubClient: ObservableObject {
         return data
     }
 
-    private func repositoryTree(_ input: String, branch requestedBranch: String) async throws -> RepositoryTree {
+    private func repositoryAddress(_ input: String) throws -> (name: String, prefix: String) {
         var repository = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if repository.hasPrefix("https://github.com/") {
-            repository = String(repository.dropFirst("https://github.com/".count))
+        if let url = URLComponents(string: repository), url.scheme == "https", url.host?.lowercased() == "github.com",
+           url.port == nil, url.user == nil, url.password == nil {
+            repository = String(url.path.dropFirst())
         }
         while repository.hasSuffix("/") { repository.removeLast() }
         if repository.hasSuffix(".git") { repository.removeLast(4) }
-
-        let parts = repository.split(separator: "/")
-        guard parts.count == 2,
-              parts.allSatisfy({ part in
-                  part.allSatisfy { ch in
-                      ch.isASCII && (ch.isLetter || ch.isNumber || "-_.".contains(ch))
-                  }
-              }) else {
-            throw MobileProjectBuildError.invalid("Use owner/repository or its GitHub URL")
+        let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ part in
+            !part.isEmpty && part != "." && part != ".." &&
+                part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
+        }) else {
+            throw MobileProjectBuildError.invalid("Use owner/repository or the GitHub repository homepage. Enter branches separately.")
         }
+        return (repository, "repos/\(component(String(parts[0])))/\(component(String(parts[1])))")
+    }
 
-        let prefix = "repos/\(component(String(parts[0])))/\(component(String(parts[1])))"
-        let repo = try await api(prefix)
-        let requestedBranch = requestedBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let branch = requestedBranch.isEmpty ? (repo["default_branch"] as? String ?? "main") : requestedBranch
-        let commitObject = try await api(prefix + "/commits/" + component(branch))
+    private func repositoryTree(_ input: String, branch requestedBranch: String) async throws -> RepositoryTree {
+        let address = try repositoryAddress(input)
+        let repo = try await api(address.prefix)
+        let requested = requestedBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branch = requested.isEmpty ? (repo["default_branch"] as? String ?? "main") : requested
+        let commitObject = try await api(address.prefix + "/commits/" + component(branch))
         guard let commitSHA = commitObject["sha"] as? String,
               let details = commitObject["commit"] as? [String: Any],
               let tree = details["tree"] as? [String: Any],
               let treeSHA = tree["sha"] as? String else {
-            throw MobileProjectBuildError.invalid("Could not resolve branch")
+            throw MobileProjectBuildError.invalid("Could not resolve branch.")
         }
 
-        let response = try await api(prefix + "/git/trees/" + component(treeSHA) + "?recursive=1")
+        let response = try await api(address.prefix + "/git/trees/" + component(treeSHA) + "?recursive=1")
         guard response["truncated"] as? Bool != true,
               let treeEntries = response["tree"] as? [[String: Any]] else {
-            throw MobileProjectBuildError.invalid("Repository tree is too large for snapshot import")
+            throw MobileProjectBuildError.invalid("GitHub truncated the repository tree. Prepare a smaller project folder on a host.")
         }
-        return RepositoryTree(repository: repository, prefix: prefix, branch: branch, commit: commitSHA,
-                              entries: treeEntries.filter { $0["type"] as? String != "tree" },
+        let entries = try treeEntries.filter { $0["type"] as? String != "tree" }.map { row in
+            guard let path = row["path"] as? String, let sha = row["sha"] as? String, let mode = row["mode"] as? String else {
+                throw MobileProjectBuildError.invalid("Malformed GitHub tree entry.")
+            }
+            return RemoteBlob(path: path, sha: sha, mode: mode, size: row["size"] as? Int ?? -1)
+        }
+        return RepositoryTree(repository: address.name, prefix: address.prefix, branch: branch, commit: commitSHA,
+                              treeSHA: treeSHA, entries: entries,
                               publicRepository: repo["private"] as? Bool == false
-                                  ? (repo["full_name"] as? String ?? parts.joined(separator: "/")) : nil)
+                                  ? (repo["full_name"] as? String ?? address.name) : nil)
     }
 
     func inspect(repository: String, branch: String) {
         guard !busy else { return }
-        busy = true
-        lastError = ""
+        preview = nil
+        candidates = []
         repositoryPreview = ""
-        status = "Inspecting repository filenames…"
-        operation = Task {
-            defer { busy = false }
-            do {
-                let tree = try await repositoryTree(repository, branch: branch)
-                try Task.checkCancellation()
-                let paths = tree.entries.compactMap { $0["path"] as? String }
-                let recognized = paths.filter(MobileBuildCheck.isBuildMarkerPath)
-                let hints = recognized.prefix(5).joined(separator: ", ")
-                let nonregular = tree.entries.filter { !["100644", "100755"].contains($0["mode"] as? String ?? "") }.count
-                let total = tree.entries.reduce(0) { sum, entry in
-                    let size = entry["size"] as? Int ?? 0
-                    return sum + (size <= 20_000_000 ? max(0, size) : 0)
+        runOperation("Finding build targets without downloading sources…") {
+            let tree = try await self.repositoryTree(repository, branch: branch)
+            try Task.checkCancellation()
+            self.preview = tree
+            self.candidates = MobileGitHubSnapshot.candidates(in: tree.entries)
+            let hasCI = tree.entries.contains { $0.path.hasPrefix(".github/workflows/") || $0.path == "codemagic.yaml" }
+            self.repositoryPreview = "\(tree.repository) · \(tree.branch) · \(tree.entries.count.formatted()) entries" +
+                (hasCI ? "\nHost build configuration found." : "")
+            self.status = "Choose a project folder. No source files downloaded."
+        }
+    }
+
+    func browseBranches(repository: String) {
+        guard !busy else { return }
+        browsedBranches = []
+        runOperation("Reading remote branches…") {
+            let address = try self.repositoryAddress(repository)
+            var branches: [String] = []
+            for page in 1...3 {
+                let list = try await self.apiJSON(address.prefix + "/branches?per_page=100&page=\(page)")
+                guard let rows = list as? [[String: Any]] else {
+                    throw MobileProjectBuildError.invalid("Unexpected GitHub branches response.")
                 }
-                var notes = [
-                    "\(tree.repository) · \(tree.branch) · \(tree.entries.count) entries",
-                    hints.isEmpty ? "No recognized build file in this tree." : "Build files: \(hints)."
-                ]
-                if tree.entries.count > 2000 || total > 200_000_000 || nonregular > 0 {
-                    notes.append("This tree exceeds the snapshot import limits or contains symlinks/submodules. Use a host checkout.")
-                }
-                if paths.contains(where: { $0.hasPrefix(".github/workflows/") }) ||
-                    paths.contains("codemagic.yaml") { notes.append("CI configuration found. No build has been started.") }
-                repositoryPreview = notes.joined(separator: "\n")
-                status = "Repository inspected; no source files downloaded."
-            } catch is CancellationError {
-                status = "Repository inspection cancelled."
-            } catch {
-                lastError = String(describing: error)
-                status = "Repository inspection failed"
+                branches += rows.compactMap { $0["name"] as? String }
+                if rows.count < 100 { break }
             }
+            self.browsedBranches = Array(Set(branches)).sorted()
+            self.status = branches.count == 300 ? "Showing first 300 branches. You can also enter a branch by name." : "Choose a branch to inspect."
         }
     }
 
     /// Snapshot-based GitHub sync. Pulls keep local-only files and reject
     /// conflicts when a remotely changed path has also changed locally.
-    func synchronize(repository input: String, branch requestedBranch: String, root: URL) async throws {
-        let snapshot = try await repositoryTree(input, branch: requestedBranch)
-        let repository = snapshot.repository, branch = snapshot.branch
-        let commitSHA = snapshot.commit, entries = snapshot.entries
-        let oversizedPaths = Set(
-            entries.compactMap { entry -> String? in
-                guard (entry["size"] as? Int ?? 0) > 20_000_000 else { return nil }
-                return entry["path"] as? String
-            }
-        )
-        let totalBytes = entries.reduce(0) { total, entry in
-            let size = entry["size"] as? Int ?? 0
-            return total + (size <= 20_000_000 ? max(0, size) : 0)
-        }
-        guard entries.count <= 2000,
-              totalBytes <= 200_000_000,
-              entries.allSatisfy({ ["100644", "100755"].contains($0["mode"] as? String ?? "") }) else {
-            throw MobileProjectBuildError.invalid(
-                "Snapshot import supports up to 2,000 regular files / 200 MB. Submodules and symlinks require a prepared project."
-            )
-        }
-
+    private func synchronize(snapshot: RepositoryTree, root: URL, scope requestedScope: MobileGitHubSnapshot.Scope?) async throws {
+        let repository = snapshot.repository, branch = snapshot.branch, commitSHA = snapshot.commit
         let previous = Self.checkout(in: root)
+        let scope = requestedScope ?? previous?.scope ?? .init()
         if let previous,
-           previous.repository != repository || previous.branch != branch {
-            throw MobileProjectBuildError.invalid("Import another branch into a new folder")
+           previous.repository != repository || previous.branch != branch || (previous.scope ?? .init()) != scope {
+            throw MobileProjectBuildError.invalid("Import a different branch or target into a new folder.")
         }
+        let manifest: Data?
+        if scope.manifestOnly {
+            guard let path = scope.repositoryPath(MobileAppManifest.filename),
+                  let entry = snapshot.entries.first(where: { $0.path == path }),
+                  entry.isRegular, (0...1_048_576).contains(entry.size) else {
+                throw MobileProjectBuildError.invalid("This selection has no usable XTool manifest.")
+            }
+            manifest = try await snapshotBlob(entry, path: entry.path, snapshot: snapshot)
+        } else { manifest = nil }
+        let entries = try MobileGitHubSnapshot.selectedFiles(in: snapshot.entries, scope: scope, manifest: manifest)
+        let oversizedPaths = Set(entries.filter { $0.size > MobileGitHubSnapshot.maximumBlob }
+            .compactMap { scope.checkoutPath($0.path) })
         let baseline = previous?.files ?? [:]
-
         var remote: [String: RemoteBlob] = [:]
+        var folded: Set<String> = []
         for entry in entries {
-            guard let path = entry["path"] as? String,
-                  let blob = entry["sha"] as? String,
-                  let mode = entry["mode"] as? String,
-                  let size = entry["size"] as? Int, size >= 0 else {
-                throw MobileProjectBuildError.invalid("Malformed repository entry")
+            guard let path = scope.checkoutPath(entry.path) else {
+                throw MobileProjectBuildError.invalid("Malformed project tree.")
             }
             _ = try MobileWorkspaceTools.destination(path, in: root)
-            guard !remote.keys.contains(where: { $0.lowercased() == path.lowercased() }) else {
+            guard folded.insert(path.precomposedStringWithCanonicalMapping.lowercased()).inserted else {
                 throw MobileProjectBuildError.invalid("Repository has colliding paths: \(path)")
             }
-            remote[path] = RemoteBlob(sha: blob, mode: mode, size: size)
+            remote[path] = entry
         }
 
         let changed = Set(remote.keys)
@@ -516,7 +537,12 @@ final class IDEGitHubClient: ObservableObject {
 
         func currentHash(_ path: String) throws -> String? {
             let url = try MobileWorkspaceTools.destination(path, in: root)
-            return fm.fileExists(atPath: url.path) ? Self.hash(try Data(contentsOf: url)) : nil
+            guard fm.fileExists(atPath: url.path) else { return nil }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true, let size = values.fileSize, size <= MobileGitHubSnapshot.maximumBlob else {
+                throw MobileProjectBuildError.invalid("Local file is not a regular snapshot file: \(path)")
+            }
+            return Self.hash(try Data(contentsOf: url, options: [.mappedIfSafe]))
         }
 
         func matchesBaseline(_ path: String) throws -> Bool {
@@ -536,11 +562,15 @@ final class IDEGitHubClient: ObservableObject {
             }
         }
 
-        let stage = root.appendingPathComponent(".xtool/Incoming/\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: stage) }
+        let identity = [repository, branch, commitSHA, scope.directory, scope.manifestOnly ? "manifest" : "folder"].joined(separator: "\0")
+        let stage = try Self.downloadCache(for: Self.hash(Data(identity.utf8)), fm: fm)
+        var completed = false
+        defer { if completed { try? fm.removeItem(at: stage) } }
 
         var next = baseline
+        for (path, entry) in remote where next[path]?.sha == entry.sha {
+            next[path]?.byteCount = entry.size
+        }
         for (index, path) in changed.enumerated() {
             try Task.checkCancellation()
             status = "Downloading \(index + 1)/\(changed.count): \(path)"
@@ -548,11 +578,20 @@ final class IDEGitHubClient: ObservableObject {
                 next.removeValue(forKey: path)
                 continue
             }
-            let data = try await snapshotBlob(entry, path: path, snapshot: snapshot)
             let staged = try MobileWorkspaceTools.destination(path, in: stage)
+            let values = try? staged.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            let data: Data
+            if path == MobileAppManifest.filename, let manifest {
+                data = manifest
+            } else if values?.isRegularFile == true, values?.fileSize == entry.size,
+                      let cached = try? Data(contentsOf: staged), Self.matchesGitBlob(cached, entry) {
+                data = cached
+            } else {
+                data = try await snapshotBlob(entry, path: entry.path, snapshot: snapshot)
+            }
             try fm.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: staged)
-            next[path] = Baseline(sha: entry.sha, hash: Self.hash(data), mode: entry.mode)
+            try data.write(to: staged, options: .atomic)
+            next[path] = Baseline(sha: entry.sha, hash: Self.hash(data), mode: entry.mode, byteCount: entry.size)
         }
 
         try Task.checkCancellation()
@@ -562,7 +601,7 @@ final class IDEGitHubClient: ObservableObject {
             }
         }
 
-        let backup = root.appendingPathComponent(".xtool/PullBackups/\(UUID().uuidString)", isDirectory: true)
+        let backup = try Self.metadataFile("PullBackups/\(UUID().uuidString)", in: root)
         var applied: [String] = []
         do {
             for path in changed {
@@ -584,10 +623,9 @@ final class IDEGitHubClient: ObservableObject {
                     try fm.removeItem(at: target)
                 }
             }
-            let metadata = Checkout(repository: repository, branch: branch, commit: commitSHA, files: next)
-            let metadataURL = root.appendingPathComponent(".xtool/github.json")
-            try fm.createDirectory(at: metadataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(metadata).write(to: metadataURL, options: .atomic)
+            let metadata = Checkout(repository: repository, branch: branch, commit: commitSHA, files: next, scope: scope)
+            try Self.save(metadata, file: "github.json", in: root)
+            completed = true
         } catch {
             for path in applied.reversed() {
                 let target = root.appendingPathComponent(path)
@@ -614,21 +652,386 @@ final class IDEGitHubClient: ObservableObject {
     }
 
     func perform(repository: String, branch: String, root: URL, completion: @escaping (URL) -> Void) {
+        runOperation("Checking for changes…") {
+            let snapshot = try await self.repositoryTree(repository, branch: branch)
+            try await self.synchronize(snapshot: snapshot, root: root, scope: nil)
+            completion(root)
+        }
+    }
+
+    func importCandidate(_ scope: MobileGitHubSnapshot.Scope, completion: @escaping (URL) -> Void) {
+        guard let snapshot = preview else { return }
+        runOperation("Preparing selected project…") {
+            let name = (scope.directory == "." ? snapshot.repository.split(separator: "/").last.map(String.init) ?? "GitHub"
+                        : scope.directory.split(separator: "/").last.map(String.init) ?? "GitHub")
+                .map { character in character.isLetter || character.isNumber || "-_.".contains(character) ? character : "_" }
+            let projects = IDEWorkspacePersistence.projects
+            let root = try MobileWorkspaceTools.destination(String(name.prefix(48)) + "-" + UUID().uuidString.prefix(8), in: projects)
+            try await self.synchronize(snapshot: snapshot, root: root, scope: scope)
+            completion(root)
+        }
+    }
+
+    private func runOperation(_ description: String, _ work: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         busy = true
         lastError = ""
+        status = description
         operation = Task {
             defer { busy = false }
-            do {
-                try await synchronize(repository: repository, branch: branch, root: root)
-                completion(root)
-            } catch is CancellationError {
-                status = "Cancelled; existing project files were preserved."
-            } catch {
-                lastError = String(describing: error)
-                status = "GitHub action failed"
+            do { try await work() }
+            catch is CancellationError { status = "Cancelled. Verified downloads can be reused on retry." }
+            catch { lastError = String(describing: error); status = "GitHub action failed" }
+        }
+    }
+
+    var canWriteGit: Bool { !token.isEmpty && !account.isEmpty }
+    func clearDiff() { displayedDiff = nil }
+
+    func reviewChanges(in root: URL) throws {
+        guard !busy, let checkout = Self.checkout(in: root) else { return }
+        reviewedChanges = []
+        displayedDiff = nil
+        lastError = ""
+        draftCommit = try Self.readDraft(in: root)
+        if draftCommit != nil { return }
+
+        runOperation("Checking local files…") {
+            let worker = Task.detached(priority: .utility) {
+                try Self.collectChanges(in: root, checkout: checkout)
+            }
+            let result = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: { worker.cancel() }
+            self.reviewedChanges = result.changes
+            self.status = result.status
+        }
+    }
+
+    private nonisolated static func collectChanges(in path: URL, checkout: Checkout) throws
+        -> (changes: [IDEGitChange], status: String) {
+        let root = path.resolvingSymlinksInPath().standardizedFileURL
+        let fm = FileManager.default
+        var changes: [IDEGitChange] = []
+        var omitted = 0
+        for (path, baseline) in checkout.files.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            guard !Self.excludedFromReview(path) else { continue }
+            let destination = try MobileWorkspaceTools.destination(path, in: root)
+            if !fm.fileExists(atPath: destination.path) {
+                changes.append(.init(path: path, kind: .deleted, old: baseline, hash: nil, mode: baseline.mode ?? "100644", bytes: 0))
+                continue
+            }
+            guard let current = try Self.readReviewFile(path, in: root) else { omitted += 1; continue }
+            let hash = Self.hash(current.data)
+            if hash != baseline.hash || (baseline.mode != nil && current.mode != baseline.mode) {
+                changes.append(.init(path: path, kind: .modified, old: baseline, hash: hash, mode: current.mode, bytes: current.data.count))
             }
         }
+
+        if checkout.scope?.manifestOnly != true {
+            let flags: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+            let known = Set(checkout.files.keys.map { $0.precomposedStringWithCanonicalMapping.lowercased() })
+            if let walker = fm.enumerator(at: root, includingPropertiesForKeys: Array(flags), options: [.skipsHiddenFiles]) {
+                var inspected = 0
+                for case let file as URL in walker {
+                    try Task.checkCancellation()
+                    inspected += 1
+                    if inspected > 5_000 { omitted += 1; break }
+                    guard file.path.hasPrefix(root.path + "/") else { continue }
+                    let path = String(file.path.dropFirst(root.path.count + 1))
+                    if Self.excludedFromReview(path) { walker.skipDescendants(); continue }
+                    let values = try file.resourceValues(forKeys: flags)
+                    guard values.isSymbolicLink != true else { walker.skipDescendants(); continue }
+                    guard values.isRegularFile == true, Self.acceptsNewFile(file),
+                          !known.contains(path.precomposedStringWithCanonicalMapping.lowercased()),
+                          let current = try Self.readReviewFile(path, in: root) else { continue }
+                    changes.append(.init(path: path, kind: .added, old: nil, hash: Self.hash(current.data),
+                                         mode: current.mode, bytes: current.data.count))
+                }
+            }
+        }
+        let sorted = Array(changes.sorted { $0.path < $1.path }.prefix(200))
+        let status = changes.count > 200 || omitted > 0
+            ? "Showing up to 200 reviewable changes. Large, unsupported, or additional files are left untouched."
+            : "\(changes.count) local changes. Nothing sent."
+        return (sorted, status)
+    }
+
+    private nonisolated static func excludedFromReview(_ path: String) -> Bool {
+        let parts = path.lowercased().split(separator: "/")
+        guard let leaf = parts.last else { return true }
+        let privateExtensions: Set<String> = ["p12", "pfx", "pem", "key", "mobileprovision", "provisionprofile", "jks", "keystore"]
+        return parts.contains { $0.hasPrefix(".") || ["build", "deriveddata", "node_modules", "target"].contains($0) } ||
+            privateExtensions.contains((String(leaf) as NSString).pathExtension) ||
+            ["credentials.json", "secrets.json", "google-services.json"].contains(leaf)
+    }
+
+    private nonisolated static func acceptsNewFile(_ file: URL) -> Bool {
+        let allowed: Set<String> = ["swift", "m", "mm", "c", "cc", "cpp", "h", "hpp", "rs", "zig", "json", "md",
+            "txt", "xml", "toml", "yaml", "yml", "plist", "xcconfig", "pbxproj", "strings", "metal", "modulemap",
+            "dart", "lua", "go", "ts", "js", "css", "html", "py"]
+        return allowed.contains(file.pathExtension.lowercased())
+    }
+
+    private nonisolated static func readReviewFile(_ path: String, in root: URL) throws -> (data: Data, mode: String)? {
+        let url = try MobileWorkspaceTools.destination(path, in: root)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let size = values.fileSize, (0...2_000_000).contains(size) else { return nil }
+        let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
+        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+        guard data.count == size else { return nil }
+        return (data, (permissions?.intValue ?? 0) & 0o100 == 0 ? "100644" : "100755")
+    }
+
+    func reviewDiff(_ change: IDEGitChange, in root: URL) {
+        guard let checkout = Self.checkout(in: root) else { return }
+        displayedDiff = nil
+        runOperation("Reading \(change.path)…") {
+            let now = try Self.readReviewFile(change.path, in: root)
+            guard now.map({ Self.hash($0.data) }) == change.hash,
+                  change.kind == .deleted || now?.mode == change.mode else {
+                throw MobileProjectBuildError.invalid("This file changed during review. Refresh local changes.")
+            }
+
+            let before: Data
+            if let original = change.old {
+                guard (original.byteCount ?? 0) <= 120_000 else {
+                    self.displayedDiff = IDEGitDiff(file: change.path, lines: nil, detail: "This file is too large for an inline diff.")
+                    self.status = "Diff preview is limited to smaller text files."
+                    return
+                }
+                let address = try self.repositoryAddress(checkout.repository)
+                let blob = try await self.api(address.prefix + "/git/blobs/" + self.component(original.sha))
+                guard let base64 = blob["content"] as? String, blob["encoding"] as? String == "base64",
+                      let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
+                      Self.hash(data) == original.hash else {
+                    throw MobileProjectBuildError.invalid("Could not confirm the base revision for this file.")
+                }
+                before = data
+            } else { before = Data() }
+
+            let after = now?.data ?? Data()
+            if before.count <= 120_000, after.count <= 120_000,
+               let previous = String(data: before, encoding: .utf8), let updated = String(data: after, encoding: .utf8),
+               !previous.contains("\0"), !updated.contains("\0"),
+               let lines = MobileGitReview.diff(before: previous, after: updated) {
+                let note = if before == after { "File permissions changed; text is unchanged." } else { "\(change.kind.rawValue) · \(lines.filter { $0.prefix == "+" }.count) inserted · \(lines.filter { $0.prefix == "-" }.count) removed" }
+                self.displayedDiff = IDEGitDiff(file: change.path, lines: lines, detail: note)
+            } else {
+                self.displayedDiff = IDEGitDiff(file: change.path, lines: nil, detail: "Binary or large text file. Compare \(before.count) bytes → \(after.count) bytes.")
+            }
+            self.status = "Diff ready."
+        }
+    }
+
+    func prepareDraft(in root: URL, paths: Set<String>, message raw: String) throws {
+        guard !busy, draftCommit == nil, let checkout = Self.checkout(in: root) else { return }
+        let message = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosen = reviewedChanges.filter { paths.contains($0.path) }
+        guard !message.isEmpty, message.utf8.count <= 2_048, !chosen.isEmpty, chosen.count == paths.count,
+              chosen.count <= 50, chosen.reduce(0, { $0 + $1.bytes }) <= 8_000_000 else {
+            throw MobileProjectBuildError.invalid("Review up to 50 files and 8 MB, and enter a short commit message.")
+        }
+        let files = try chosen.map { item in
+            guard item.old == checkout.files[item.path] else {
+                throw MobileProjectBuildError.invalid("This checkout changed. Refresh and review again.")
+            }
+            let current = try Self.readReviewFile(item.path, in: root)
+            if item.kind == .deleted {
+                let file = try MobileWorkspaceTools.destination(item.path, in: root)
+                guard !FileManager.default.fileExists(atPath: file.path) else {
+                    throw MobileProjectBuildError.invalid("\(item.path) is no longer deleted. Refresh the review.")
+                }
+            } else {
+                guard let current, Self.hash(current.data) == item.hash, current.mode == item.mode else {
+                    throw MobileProjectBuildError.invalid("\(item.path) changed. Refresh the review.")
+                }
+            }
+            return IDEGitDraft.File(change: item, contents: current?.data)
+        }
+        let draft = IDEGitDraft(id: UUID(), repository: checkout.repository, branch: checkout.branch, base: checkout.commit,
+                             message: message, files: files)
+        try Self.save(draft, file: "git-draft.json", in: root)
+        draftCommit = draft
+        status = "Commit prepared locally. Nothing sent to GitHub."
+    }
+
+    func discardDraft(in root: URL) throws {
+        guard !busy else { return }
+        let url = try Self.metadataFile("git-draft.json", in: root)
+        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        draftCommit = nil
+        status = "Prepared commit discarded. Local edits were kept."
+    }
+
+    private static func readDraft(in root: URL) throws -> IDEGitDraft? {
+        let url = try metadataFile("git-draft.json", in: root)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 12_000_000 else {
+            throw MobileProjectBuildError.invalid("This saved commit review exceeds its size limit.")
+        }
+        return try JSONDecoder().decode(IDEGitDraft.self, from: Data(contentsOf: url))
+    }
+
+    func pushDraft(in root: URL, newBranch: String) {
+        guard let draft = draftCommit, let checkout = Self.checkout(in: root) else { return }
+        runOperation("Checking remote permissions and commit base…") {
+            guard self.canWriteGit, draft.repository == checkout.repository, draft.branch == checkout.branch, draft.base == checkout.commit,
+                  !draft.files.isEmpty, draft.files.count <= 50, draft.message.utf8.count <= 2_048 else {
+                throw MobileProjectBuildError.invalid("Connect a write token and prepare a fresh commit for this checkout.")
+            }
+
+            let destination = newBranch.isEmpty ? draft.branch : newBranch
+            let creatingBranch = destination != draft.branch
+            try MobileGitReview.validateBranch(destination)
+            try MobileGitReview.validateBranch(draft.branch)
+            let snapshot = try await self.repositoryTree(draft.repository, branch: draft.branch)
+            let scope = checkout.scope ?? .init()
+            let baseBranch = try await self.api(snapshot.prefix + "/branches/" + self.component(draft.branch))
+            let repo = try await self.api(snapshot.prefix)
+            let branchHead = (baseBranch["commit"] as? [String: Any])?["sha"] as? String
+            guard let defaultBranch = repo["default_branch"] as? String, !defaultBranch.isEmpty else {
+                throw MobileProjectBuildError.invalid("Could not verify the default branch. Nothing was pushed.")
+            }
+            try MobileGitReview.validatePush(baseCommit: draft.base, branchHead: branchHead ?? "",
+                isDefaultBranch: defaultBranch == draft.branch,
+                isProtected: baseBranch["protected"] as? Bool != false, creatingBranch: creatingBranch)
+            guard snapshot.commit == draft.base else {
+                throw MobileProjectBuildError.invalid("The remote branch moved. Pull before retrying.")
+            }
+
+            var remote: [String: String] = [:]
+            for item in snapshot.entries { remote[item.path] = item.sha }
+            let rememberedBytes = draft.files.reduce(0) { $0 + ($1.contents?.count ?? 0) }
+            guard rememberedBytes <= 8_000_000 else { throw MobileProjectBuildError.invalid("The prepared commit exceeds 8 MB.") }
+            var seen: Set<String> = []
+            for file in draft.files {
+                let change = file.change
+                let local = try MobileWorkspaceTools.destination(change.path, in: root)
+                let current = try Self.readReviewFile(change.path, in: root)
+                guard !Self.excludedFromReview(change.path), seen.insert(change.path.lowercased()).inserted,
+                      let path = scope.repositoryPath(change.path), checkout.files[change.path] == change.old,
+                      remote[path] == change.old?.sha,
+                      ["100644", "100755"].contains(change.mode) else {
+                    throw MobileProjectBuildError.invalid("The checked-out base of \(change.path) no longer matches the reviewed file.")
+                }
+                if let contents = file.contents {
+                    guard change.kind != .deleted, let current, Self.hash(contents) == change.hash,
+                          Self.hash(current.data) == change.hash, current.mode == change.mode else {
+                        throw MobileProjectBuildError.invalid("\(change.path) changed after review. No commit was pushed.")
+                    }
+                } else {
+                    guard change.kind == .deleted, !FileManager.default.fileExists(atPath: local.path) else {
+                        throw MobileProjectBuildError.invalid("\(change.path) is no longer deleted. No commit was pushed.")
+                    }
+                }
+            }
+
+            var updates: [[String: Any]] = []
+            var next = checkout.files
+            for (index, file) in draft.files.enumerated() {
+                try Task.checkCancellation()
+                let change = file.change
+                guard let path = scope.repositoryPath(change.path) else {
+                    throw MobileProjectBuildError.invalid("Invalid reviewed path.")
+                }
+                self.status = "Preparing GitHub object \(index + 1)/\(draft.files.count)…"
+                if let contents = file.contents, let hash = change.hash {
+                    let blob = try await self.api(snapshot.prefix + "/git/blobs", method: "POST", body: [
+                        "encoding": "base64", "content": contents.base64EncodedString(),
+                    ])
+                    guard let sha = blob["sha"] as? String else { throw MobileProjectBuildError.invalid("GitHub did not return a blob ID.") }
+                    updates.append(["path": path, "mode": change.mode, "type": "blob", "sha": sha])
+                    next[change.path] = Baseline(sha: sha, hash: hash, mode: change.mode, byteCount: contents.count)
+                } else {
+                    updates.append(["path": path, "mode": change.mode, "type": "blob", "sha": NSNull()])
+                    next.removeValue(forKey: change.path)
+                }
+            }
+
+            let tree = try await self.api(snapshot.prefix + "/git/trees", method: "POST", body: ["base_tree": snapshot.treeSHA, "tree": updates])
+            guard let treeID = tree["sha"] as? String else { throw MobileProjectBuildError.invalid("GitHub did not return a tree ID.") }
+            let commit = try await self.api(snapshot.prefix + "/git/commits", method: "POST",
+                body: ["message": draft.message, "tree": treeID, "parents": [draft.base]])
+            guard let commitID = commit["sha"] as? String else { throw MobileProjectBuildError.invalid("GitHub did not return a commit ID.") }
+            try Task.checkCancellation()
+
+            let baseRef = draft.branch.split(separator: "/").map { self.component(String($0)) }.joined(separator: "/")
+            let latestBase = try await self.api(snapshot.prefix + "/git/ref/heads/" + baseRef)
+            guard (latestBase["object"] as? [String: Any])?["sha"] as? String == draft.base else {
+                throw MobileProjectBuildError.invalid("The remote branch moved while preparing this commit. Pull and review again.")
+            }
+            try Task.checkCancellation()
+            // No cancellation or force update once advancing the visible ref.
+            self.isPublishingRef = true
+            defer { self.isPublishingRef = false }
+            self.status = "Publishing \(destination)…"
+            let encoded = destination.split(separator: "/").map { self.component(String($0)) }.joined(separator: "/")
+            do {
+                let reference: [String: Any]
+                if creatingBranch {
+                    reference = try await self.api(snapshot.prefix + "/git/refs", method: "POST",
+                                                    body: ["ref": "refs/heads/" + destination, "sha": commitID])
+                } else {
+                    reference = try await self.api(snapshot.prefix + "/git/refs/heads/" + encoded, method: "PATCH",
+                                                    body: ["sha": commitID, "force": false])
+                }
+                guard (reference["object"] as? [String: Any])?["sha"] as? String == commitID else {
+                    throw MobileProjectBuildError.invalid("GitHub did not confirm the new branch head.")
+                }
+            } catch {
+                let refreshed = try? await self.api(snapshot.prefix + "/git/ref/heads/" + encoded)
+                guard (refreshed?["object"] as? [String: Any])?["sha"] as? String == commitID else {
+                    throw MobileProjectBuildError.invalid("Could not confirm the push to \(destination). Check GitHub before retrying. \(error)")
+                }
+            }
+
+            self.reviewedChanges = []
+            self.draftCommit = nil
+            let pushed = Checkout(repository: checkout.repository, branch: destination, commit: commitID, files: next, scope: scope)
+            do {
+                try Self.save(pushed, file: "github.json", in: root)
+                try FileManager.default.removeItem(at: Self.metadataFile("git-draft.json", in: root))
+                self.status = "Pushed \(commitID.prefix(8)) to \(destination)."
+            } catch {
+                self.status = "Pushed \(commitID.prefix(8)) to \(destination). Reopen that branch to refresh this local snapshot."
+            }
+        }
+    }
+
+
+    private static func downloadCache(for key: String, fm: FileManager) throws -> URL {
+        let directory = try fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("XToolPendingSnapshots", isDirectory: true)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let stage = try MobileWorkspaceTools.destination(key, in: directory)
+        // Retain at most one other interrupted download.
+        let others = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]))?
+            .filter { $0.path != stage.path && $0.lastPathComponent.count == 64 && $0.lastPathComponent.allSatisfy(\.isHexDigit) }
+            .sorted { lhs, rhs in
+                let l = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let r = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return l > r
+            } ?? []
+        for old in others.dropFirst() { try? fm.removeItem(at: old) }
+        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        return stage
+    }
+
+    private static func metadataFile(_ name: String, in root: URL) throws -> URL {
+        let folder = root.appendingPathComponent(".xtool", isDirectory: true)
+        guard (try? FileManager.default.destinationOfSymbolicLink(atPath: folder.path)) == nil else {
+            throw MobileProjectBuildError.invalid("Project metadata path is not a local folder.")
+        }
+        return try MobileWorkspaceTools.destination(name, in: folder)
+    }
+
+    private static func save<T: Encodable>(_ data: T, file: String, in root: URL) throws {
+        let url = try metadataFile(file, in: root)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(data).write(to: url, options: .atomic)
     }
 }
 
@@ -644,6 +1047,11 @@ struct IDEGitHubView: View {
     @XToolState private var branch = ""
     @XToolState private var personalToken = ""
     @XToolState private var error = ""
+    @XToolState private var inspectedInput: String?
+    @XToolState private var branchesInput: String?
+    @XToolState private var showingSourceControl = false
+
+    private var inspectionMatches: Bool { inspectedInput == repository + "\0" + branch }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -655,7 +1063,7 @@ struct IDEGitHubView: View {
             )
 
             Picker("Workspace", selection: $tab) {
-                Text("Repositories").tag("Repositories")
+                Text("Import").tag("Repositories")
                 Text("Projects").tag("Projects")
                 Text("Account").tag("Account")
             }
@@ -677,7 +1085,7 @@ struct IDEGitHubView: View {
                     Section("Activity") {
                         if client.busy {
                             ProgressView(client.status)
-                            Button("Cancel") { client.cancel() }
+                            if !client.isPublishingRef { Button("Cancel") { client.cancel() } }
                         } else {
                             Text(client.status)
                                 .foregroundStyle(.secondary)
@@ -706,6 +1114,9 @@ struct IDEGitHubView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(tab == "Projects" ? "Project Manager" : "GitHub")
         .task { await client.restoreAccount() }
+        .sheet(isPresented: $showingSourceControl) {
+            if let projectRoot { IDEGitReviewView(root: projectRoot, prepareMutation: prepareMutation, client: client) }
+        }
     }
 
     private var bannerSubtitle: String {
@@ -720,76 +1131,111 @@ struct IDEGitHubView: View {
     @ViewBuilder
     private var repositorySection: some View {
         Section {
-            Label("Bring a project to your iPad", systemImage: "arrow.down.doc")
-                .font(.headline)
-            TextField("Repository URL or owner/repository", text: $repository)
+            TextField("GitHub URL or owner/repository", text: $repository)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
-            TextField("Branch · leave blank for default", text: $branch)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+            HStack(spacing: 12) {
+                TextField("Default branch", text: $branch)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Browse branches") {
+                    branchesInput = repository
+                    client.browseBranches(repository: repository)
+                }
+                .buttonStyle(.borderless)
+            }
+            if branchesInput == repository && !client.browsedBranches.isEmpty {
+                Picker("Remote branch", selection: $branch) {
+                    Text("Default").tag("")
+                    if !branch.isEmpty && !client.browsedBranches.contains(branch) { Text(branch).tag(branch) }
+                    ForEach(client.browsedBranches, id: \.self) { name in Text(name).tag(name) }
+                }
+            }
             Button {
+                inspectedInput = repository + "\0" + branch
                 client.inspect(repository: repository, branch: branch)
             } label: {
-                Label("Inspect build files", systemImage: "doc.text.magnifyingglass")
-            }
-            .disabled(client.busy || repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            if !client.repositoryPreview.isEmpty {
-                Text(client.repositoryPreview)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
-
-            Button {
-                importRepository()
-            } label: {
-                Label("Import repository", systemImage: "arrow.down.circle.fill")
-                    .frame(maxWidth: .infinity)
+                Label("Find build targets", systemImage: "doc.text.magnifyingglass")
             }
             .buttonStyle(.borderedProminent)
             .disabled(client.busy || repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-            Button {
-                tab = "Projects"
-            } label: {
-                Label("Open Project Manager", systemImage: "square.grid.2x2")
-            }
-
             if client.account.isEmpty {
                 Button("Connect an account for private repositories") { tab = "Account" }
             }
-        } footer: {
-            Text("Source files are downloaded to Projects. Build Check explains whether this project can build on iPad or needs a host.")
+        } header: { Text("GitHub repository") } footer: {
+            Text("Inspect any readable branch before choosing what to download. No repository scripts run.")
+        }
+        .disabled(client.busy)
+
+        if inspectionMatches && !client.repositoryPreview.isEmpty {
+            Section {
+                Text(client.repositoryPreview)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                ForEach(client.candidates) { candidate in
+                    candidateRow(candidate)
+                }
+            } header: { Text("Project folders") } footer: {
+                Text("A filename hint is not a build result. Build Check validates the imported project and explains what to do next.")
+            }
         }
 
         if let root = projectRoot, let checkout = IDEGitHubClient.checkout(in: root) {
-            Section("Current checkout") {
-                Label(checkout.repository, systemImage: "folder")
+            Section {
+                Label(checkout.repository, systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.headline)
-                Text("\(checkout.branch) · \(checkout.commit.prefix(8))")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                Text("\(checkout.branch) · \(checkout.commit.prefix(8))" + (checkout.scope?.directory == "." ? "" : checkout.scope.map { " · " + $0.directory } ?? ""))
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                Button("Review local changes & commits") { showingSourceControl = true }
                 Button("Pull latest changes") {
                     do {
                         error = ""
                         try prepareMutation()
-                        client.perform(
-                            repository: checkout.repository,
-                            branch: checkout.branch,
-                            root: root,
-                            completion: onOpen
-                        )
-                    } catch {
-                        self.error = String(describing: error)
-                    }
+                        client.perform(repository: checkout.repository, branch: checkout.branch, root: root, completion: onOpen)
+                    } catch { self.error = String(describing: error) }
                 }
-                .disabled(client.busy)
-                Text("Conflicting local edits stop the pull so you can resolve them.")
-                    .font(.caption)
+                Button("Browse another branch") {
+                    repository = checkout.repository
+                    branch = checkout.branch
+                    branchesInput = checkout.repository
+                    client.browseBranches(repository: checkout.repository)
+                }
+            } header: { Text("Current workspace") } footer: {
+                Text("Opening a different branch makes a separate local copy. Pull stops if it would overwrite a local edit.")
+            }
+            .disabled(client.busy)
+        }
+    }
+
+    private func candidateRow(_ candidate: MobileGitHubSnapshot.Candidate) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(candidate.directory == "." ? "Repository root" : candidate.directory)
+                    .font(.headline)
+                Spacer(minLength: 4)
+                Text(candidate.kind.rawValue).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            }
+            Text(candidate.kind.nextStep).font(.caption).foregroundStyle(.secondary)
+            Text("\(candidate.fileCount.formatted()) files · \(ByteCountFormatter.string(fromByteCount: Int64(candidate.importBytes), countStyle: .file))")
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            if candidate.permitsFolder {
+                Button(candidate.oversized == 0 ? "Import this folder" : "Import, skipping \(candidate.oversized) large files") {
+                    importSelection(.init(directory: candidate.directory))
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Text(candidate.hasSpecialFiles ? "This folder has links or submodules." : "This folder exceeds the 2,000-file or 200 MB download budget.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if candidate.kind == .mobile {
+                Button("Fetch declared app inputs only") {
+                    importSelection(.init(directory: candidate.directory, manifestOnly: true))
+                }
+                .buttonStyle(.bordered)
             }
         }
+        .padding(.vertical, 4)
+        .disabled(client.busy)
     }
 
     @ViewBuilder
@@ -806,7 +1252,7 @@ struct IDEGitHubView: View {
         Section {
             Label("Connect with a personal access token", systemImage: "key.fill")
                 .font(.headline)
-            Text("1. Create a fine-grained token on GitHub. Select your repositories and set Contents to Read-only.")
+            Text("1. Create a fine-grained token on GitHub for these repositories. Use Contents: Read for import, or Contents: Read and write if you’ll publish reviewed commits.")
             Link(
                 "Create token on GitHub",
                 destination: URL(string: "https://github.com/settings/personal-access-tokens/new")!
@@ -861,15 +1307,11 @@ struct IDEGitHubView: View {
         }
     }
 
-    private func importRepository() {
+    private func importSelection(_ scope: MobileGitHubSnapshot.Scope) {
         do {
             error = ""
             try prepareMutation()
-            let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("Projects/GitHub-\(UUID().uuidString.prefix(8))", isDirectory: true)
-            client.perform(repository: repository, branch: branch, root: root) { url in
-                onOpen(url)
-            }
+            client.importCandidate(scope, completion: onOpen)
         } catch {
             self.error = String(describing: error)
         }

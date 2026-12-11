@@ -58,11 +58,18 @@ public enum MobileAppStarter {
 public final class MobileBuildProgress: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
+    private var recordedEvents: [MobileBuildEvent] = []
     private var cancelled = false
     private var finished = false
     public init() {}
     public func append(_ line: String) { lock.lock(); defer { lock.unlock() }; lines.append(line) }
     public func drain() -> [String] { lock.lock(); defer { lock.unlock() }; let result = lines; lines.removeAll(); return result }
+    public func record(_ event: MobileBuildEvent) {
+        lock.lock(); defer { lock.unlock() }
+        recordedEvents.append(event)
+        if recordedEvents.count > 200 { recordedEvents.remove(at: 1) }
+    }
+    public var events: [MobileBuildEvent] { lock.lock(); defer { lock.unlock() }; return recordedEvents }
     public func cancel() { lock.lock(); defer { lock.unlock() }; cancelled = true }
     public func finish() { lock.lock(); defer { lock.unlock() }; finished = true }
     public var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }

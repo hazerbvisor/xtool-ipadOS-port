@@ -1,0 +1,58 @@
+name: Rustudio device import kit
+
+on:
+  workflow_dispatch:
+    inputs:
+      rustudio_revision:
+        description: Exact rustudio-tweaks commit containing xtool-mobile.json
+        type: string
+        required: true
+        default: 12a52a6d1cb6cc5d465197b1d64ec31307fd211e
+
+permissions:
+  contents: read
+
+jobs:
+  rustudio-kit:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Require an exact Rustudio revision
+        shell: bash
+        env:
+          REVISION: "${{ inputs.rustudio_revision }}"
+        run: |
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Enter a full lowercase Git commit SHA."
+            exit 1
+          }
+      - uses: actions/checkout@v6
+        with:
+          repository: hazerbvisor/rustudio-tweaks
+          ref: ${{ inputs.rustudio_revision }}
+          path: rustudio-source
+          persist-credentials: false
+      - name: Build matching Rustudio arm64 library and import kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-ios
+          python3 scripts/xtool-host-build.py rustudio-kit \
+            --project rustudio-source --output "$RUNNER_TEMP/rustudio-xtool-result"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: rustudio-xtool-device-kit
+          path: ${{ runner.temp }}/rustudio-xtool-result/
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: rustudio-device-kit-log
+          path: ${{ runner.temp }}/rustudio-xtool-result/build.log
+          retention-days: 14
+          if-no-files-found: ignore

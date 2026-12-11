@@ -8,14 +8,25 @@ public struct MobileSourceDiagnostic: Identifiable, Hashable, Sendable {
     public let severity: String
     public let message: String
 
+    public func sourceURL(in buildRoot: URL) -> URL? {
+        guard line > 0, column > 0 else { return nil }
+        let root = buildRoot.resolvingSymlinksInPath().standardizedFileURL
+        let candidate = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
+        let source = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard source.path.hasPrefix(root.path + "/"),
+              (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return source
+    }
+
     public static func parse(_ text: String) -> [Self] {
-        let pattern = #"^(.+?):([0-9]+):([0-9]+): (error|warning|note): (.+)$"#
+        let pattern = #"^(.+?):([0-9]+):([0-9]+): (fatal error|error|warning|note): (.+)$"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else { return [] }
         let source = text as NSString
         return regex.matches(in: text, range: NSRange(location: 0, length: source.length)).compactMap { match in
             let fields = (1...5).map { source.substring(with: match.range(at: $0)) }
             guard let line = Int(fields[1]), let column = Int(fields[2]) else { return nil }
-            return Self(path: fields[0], line: line, column: column, severity: fields[3], message: fields[4])
+            return Self(path: fields[0], line: line, column: column,
+                        severity: fields[3] == "fatal error" ? "error" : fields[3], message: fields[4])
         }
     }
 }

@@ -68,7 +68,9 @@ private final class CancelDuringPackaging: @unchecked Sendable {
         let root = fm.temporaryDirectory.appendingPathComponent("xtool-project-tests-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
         try SDKSelectionChecks.run(in: root.appendingPathComponent("SDK-Selection"))
+        try HostAndSwiftPMChecks.run(in: root.appendingPathComponent("Host-And-SwiftPM"))
         try BuildDiscoveryChecks.run(in: root.appendingPathComponent("BuildDiscovery"))
+        try WorkspaceImportChecks.run(in: root.appendingPathComponent("WorkspaceImport"))
         try NativeArtifactChecks.run(in: root.appendingPathComponent("NativeArtifacts"))
         try SDKFrameworkProbeChecks.run(in: root.appendingPathComponent("FrameworkProbes"))
         try workspaceChecks(in: root.appendingPathComponent("WorkspaceChecks"))
@@ -84,6 +86,8 @@ private final class CancelDuringPackaging: @unchecked Sendable {
         }
         let runtime = try runtimeArchive("usr/lib/swift/clang/lib/darwin/libclang_rt.ios.a")
         let imported = try XcodeImportChecks.run(root: root.appendingPathComponent("Xcode-Import", isDirectory: true))
+        try TargetSettingsChecks.run(in: root.appendingPathComponent("TargetSettings"), xcodeProject: imported,
+            toolchain: toolchain, engine: RecordingCompiler())
         let xcodeEngine = RecordingCompiler()
         let xcodeOutput = try MobileProjectBuilder.build(project: imported, toolchain: toolchain, engine: xcodeEngine,
             outputDirectory: root.appendingPathComponent("XcodeBuild"))
@@ -253,6 +257,7 @@ private final class CancelDuringPackaging: @unchecked Sendable {
             } catch MobileIPAPackager.PackagerError.invalidArchivePath { }
         }
         try BuildPipelineAuditChecks.run(in: root.appendingPathComponent("BuildPipelineAudit"))
+        try BuildRoadmapChecks.run(in: root.appendingPathComponent("BuildRoadmap"))
         print("PASS: dependency order, multi-file jobs, iOS runtime linkage/discovery/preflight, IPA output, failure handling, cycles and archive paths")
     }
 }

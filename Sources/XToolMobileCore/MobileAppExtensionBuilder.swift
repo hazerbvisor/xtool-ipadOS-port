@@ -152,7 +152,9 @@ enum MobileAppExtensionBuilder {
                     "-emit-module-path", module.path,
                     "-o", object.path,
                 ]
-                try stage("Compiling \(appExtension.name): \(target.name) (Swift)")
+                let sourceLabel = swiftSources.count == 1
+                    ? swiftSources[0].lastPathComponent : "\(swiftSources.count) Swift files"
+                try stage("Compiling \(appExtension.name): \(target.name) · \(sourceLabel)")
                 try checked(
                     engine.runSwiftFrontend(
                         arguments: args,
@@ -249,10 +251,10 @@ enum MobileAppExtensionBuilder {
             let origin = try input(resource.path)
             let directory = (try origin.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true
             for file in try MobileProjectPaths.files(resource.path, root: project.root) {
-                if ["xcassets", "storyboard", "xib"].contains(file.pathExtension)
+                if ["xcassets", "storyboard", "xib", "metal"].contains(file.pathExtension.lowercased())
                     || file.path.contains(".xcassets/") {
                     throw MobileProjectBuildError.invalid(
-                        "Compile extension asset catalogs/storyboards on the host before importing: \(file.lastPathComponent)"
+                        "Compile extension asset catalogs, storyboards, or Metal files on the host before importing: \(file.lastPathComponent)"
                     )
                 }
                 let suffix = directory ? String(file.path.dropFirst(origin.path.count + 1)) : ""

@@ -122,14 +122,25 @@ class PreparationTests(unittest.TestCase):
         (self.build / 'description.json').write_text(json.dumps(description))
         self.output.rmdir()
         def run(command, cwd):
-            return str(self.build) if '--show-bin-path' in command else 'Swift version 6.3.2'
+            if '--show-bin-path' in command:
+                self.assertIn('--disable-automatic-resolution', command)
+                self.assertEqual(command[command.index('--scratch-path') + 1], str(self.build.parent))
+                return str(self.build)
+            return 'Swift version 6.3.2'
         def driver(command, **kwargs):
             frontend = ['/host/swift-frontend', '-frontend', '-c', str(source)] + arguments
             return subprocess.CompletedProcess(command, 0, shlex.join(frontend), '')
-        argv = ['prepare-mobile-project.py', '--project', str(self.project), '--product', 'App', '--skip-build', '--output', str(self.output)]
+        pins = '{"version":3,"pins":[{"identity":"example","state":{"revision":"fixture"}}]}'
+        (self.project / 'Package.resolved').write_text(pins)
+        argv = ['prepare-mobile-project.py', '--project', str(self.project), '--product', 'App',
+                '--cache-directory', str(self.build.parent), '--skip-build', '--output', str(self.output)]
         with patch.object(sys, 'argv', argv), patch.object(prepare, 'run', run), patch.object(prepare.subprocess, 'run', driver):
             prepare.main()
         exported = json.loads((self.output / 'xtool-mobile.json').read_text())
+        receipt = json.loads((self.output / 'xtool-swiftpm.json').read_text())
+        self.assertEqual(receipt['pinCount'], 1)
+        self.assertEqual((self.output / 'Package.resolved').read_text(), pins)
+        self.assertIsNotNone(receipt['pinsSHA256'])
         self.assertEqual(len(exported['targets']), 1)
         self.assertEqual(len(exported['linkFiles']), 3)
         self.assertIn('PreparedBuild/Example.framework/Example', exported['linkFiles'])

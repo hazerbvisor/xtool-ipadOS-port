@@ -15,6 +15,9 @@ struct IDECodeEditor: UIViewRepresentable {
     var symbols: [String] = []
     var diagnostics: [MobileSourceDiagnostic] = []
     var editable = true
+    var onLookup: ((String) -> Void)? = nil
+    var onLookupAt: ((String, Int, Int) -> Void)? = nil
+    var onBeginEditing: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -85,6 +88,22 @@ struct IDECodeEditor: UIViewRepresentable {
             self.parent = parent
         }
 
+        func textViewDidBeginEditing(_ textView: UITextView) { parent.onBeginEditing?() }
+
+        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard parent.onLookup != nil || parent.onLookupAt != nil, let text = textView.text,
+                  let match = MobileEditorCompletion.match(in: text as NSString, at: range.location),
+                  range.length == 0 || (range.location == match.range.location && range.length == match.range.length) else { return nil }
+            let prefix = (text as NSString).substring(to: match.range.location).components(separatedBy: "\n")
+            let line = prefix.count, column = (prefix.last?.utf16.count ?? 0) + 1
+            let lookup = UIAction(title: "Look Up Symbol", image: UIImage(systemName: "text.magnifyingglass")) { [weak self] _ in
+                guard let self else { return }
+                if let precise = self.parent.onLookupAt { precise(match.word, line, column) }
+                else { self.parent.onLookup?(match.word) }
+            }
+            return UIMenu(children: [lookup] + suggestedActions)
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             guard parent.editable, !isApplyingHighlighting else { return }
             parent.text = textView.text
@@ -133,17 +152,14 @@ struct IDECodeEditor: UIViewRepresentable {
         func updateCompletions() {
             guard parent.editable, let view = container?.textView else { return }
             let text = (view.text ?? "") as NSString
-            let caret = min(view.selectedRange.location, text.length)
-            let prefixText = text.substring(with: NSRange(location: max(0, caret - 100), length: min(100, caret)))
-            let regex = try? NSRegularExpression(pattern: #"[A-Za-z_][A-Za-z0-9_]*$"#)
-            let range = regex?.firstMatch(in: prefixText, range: NSRange(location: 0, length: (prefixText as NSString).length))?.range
-            let prefix = range.map { (prefixText as NSString).substring(with: $0) } ?? ""
-            completionRange = NSRange(location: caret - (prefix as NSString).length, length: (prefix as NSString).length)
-            let keywords = ["func", "struct", "class", "protocol", "extension", "import", "return", "guard", "private", "public", "static", "async", "await", "throws", "String", "Int", "Bool", "View", "Text", "VStack", "HStack", "Button", "ForEach"]
-            let names = Set(parent.symbols + keywords)
-            let candidates = prefix.count >= 2 ? Array(names.filter { $0 != prefix && $0.lowercased().hasPrefix(prefix.lowercased()) }.sorted().prefix(4)) : []
+            let selection = view.selectedRange
+            let match = selection.length == 0 ? MobileEditorCompletion.match(in: text, at: selection.location) : nil
+            let prefix = match?.prefix ?? ""
+            completionRange = match?.range ?? NSRange(location: min(selection.location, text.length), length: 0)
+            let candidates = MobileEditorCompletion.ranked(prefix: prefix, language: parent.language.rawValue, project: parent.symbols)
             var items = [UIBarButtonItem(title: "⇥", style: .plain, target: self, action: #selector(indent))]
             items += candidates.map { UIBarButtonItem(title: $0, style: .plain, target: self, action: #selector(complete(_:))) }
+            for item in items.dropFirst() { item.accessibilityHint = "Insert this offline completion" }
             suggestions.items = items
             suggestions.sizeToFit()
             if view.inputAccessoryView !== suggestions { view.inputAccessoryView = suggestions; view.reloadInputViews() }

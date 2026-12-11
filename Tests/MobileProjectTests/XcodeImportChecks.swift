@@ -80,9 +80,28 @@ enum XcodeImportChecks {
         try check(MobileBuildCheck.summary(in: root).hasPrefix("On iPad"), "Xcode readiness shown")
         try check(!fm.fileExists(atPath: root.appendingPathComponent(MobileAppManifest.filename).path), "no manifest written")
         try expectBlock(fixture.replacingOccurrences(of: "path = Hello.swift", with: "path = ../Hello.swift"), "leaves the project")
-        try expectBlock(fixture.replacingOccurrences(of: "isa = PBXResourcesBuildPhase", with: "isa = PBXShellScriptBuildPhase"), "will not execute")
+        try expectBlock(fixture.replacingOccurrences(of: "isa = PBXResourcesBuildPhase", with: "isa = PBXShellScriptBuildPhase"), "never runs")
         try expectBlock(fixture.replacingOccurrences(of: "path = message.json", with: "path = Missing.xcassets"), "Missing input")
-        try expectBlock(fixture.replacingOccurrences(of: "targets = (APP,)", with: "targets = (APP, TESTS,)"), "exactly one")
+        let multi = fixture.replacingOccurrences(of: "targets = (APP,)", with: "targets = (APP, TESTS,)")
+            .replacingOccurrences(of: "objects = {", with: """
+                objects = {
+                TESTS = { isa = PBXNativeTarget; name = HelloTests; productType = "com.apple.product-type.bundle.unit-test"; };
+                """)
+        try write(multi)
+        let testCompanion = try MobileAppManifest.load(from: root)
+        try check(testCompanion.targets.map(\.name) == ["Hello"], "single app only, independent unit-test target not built")
+        let extensionProject = multi.replacingOccurrences(of: "com.apple.product-type.bundle.unit-test", with: "com.apple.product-type.app-extension")
+        try expectBlock(extensionProject, "multi-product graph")
+        let packageProject = fixture
+            .replacingOccurrences(of: "targets = (APP,);", with: "targets = (APP,); packageReferences = (PKG,);")
+            .replacingOccurrences(of: "dependencies = ();", with: "dependencies = (); packageProductDependencies = (LIB,);")
+            .replacingOccurrences(of: "objects = {", with: """
+                objects = {
+                PKG = { isa = XCLocalSwiftPackageReference; relativePath = Modules/Custom; };
+                LIB = { isa = XCSwiftPackageProductDependency; productName = CustomModule; };
+                """)
+        try expectBlock(packageProject, "Local Swift package products: CustomModule")
+        try check(MobileBuildCheck.summary(in: root).hasPrefix("Host build"), "local package has a precise host route")
         try expectBlock(fixture.replacingOccurrences(of: "GENERATE_INFOPLIST_FILE = YES;",
             with: "GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_NSCameraUsageDescription = Camera;"), "NSCameraUsageDescription")
         try expectBlock(fixture.replacingOccurrences(of: "platformFilter = maccatalyst", with: "platformFilter = unknown"), "Unsupported Xcode platform filter")
@@ -97,7 +116,18 @@ enum XcodeImportChecks {
         try check(syncedManifest.targets.first?.sources == ["App/Hello.swift"], "synchronized source directory mapped")
         let catalog = root.appendingPathComponent("App/Assets.xcassets")
         try fm.createDirectory(at: catalog, withIntermediateDirectories: true)
-        try expectBlock(synced, "Assets.xcassets needs Xcode resource preparation")
+        try expectBlock(synced, MobileXcodeProject.preparedCatalog)
+        try check(MobileBuildCheck.summary(in: root).hasPrefix("Needs setup"), "unprepared assets aren't labeled buildable")
+        let compiled = root.appendingPathComponent(MobileXcodeProject.preparedCatalog)
+        try fm.createDirectory(at: compiled.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("compiled asset fixture".utf8).write(to: compiled)
+        let assetInfo = root.appendingPathComponent("XToolPrepared/AssetInfo.plist")
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIconName": "FixtureIcon"], format: .xml, options: 0)
+            .write(to: assetInfo)
+        let prepared = try MobileAppManifest.load(from: root)
+        try check(prepared.resources?.contains { $0.path == MobileXcodeProject.preparedCatalog && $0.destination == "Assets.car" } == true,
+                  "prepared asset bundle is copied as Assets.car")
+        try check(prepared.infoPlist == "XToolPrepared/AssetInfo.plist", "prepared icon metadata copied")
         try fm.removeItem(at: catalog)
         try write(fixture)
 

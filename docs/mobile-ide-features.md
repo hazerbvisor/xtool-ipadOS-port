@@ -10,15 +10,25 @@ Open the workspace tools menu beside the project status. The existing build acti
 - The console Issues tab opens diagnostics at their source location. SDK diagnostics outside the project remain in the log.
 - Builds show target/link/package progress and reuse a module cache keyed by project, manifest, compiler and SDK identity. A first SwiftUI build can still be slow. Build history opens recovered logs and exports previous IPAs; its clear-cache action forces regeneration.
 
-## GitHub
+## Open Workspace
 
-Open the visible **GitHub** toolbar button. The **Repositories** tab imports public repositories without an account. The **Account** tab guides you through creating a fine-grained token with repository Contents read access; paste it and select **Connect GitHub**. Your GitHub password will not work in the token field. OAuth device sign-in is under **Advanced** and requires the client ID of your own registered OAuth app with **Device Flow enabled**. No OAuth client secret belongs in the iPad app.
+Open Workspace brings Files folders, ZIP archives, recents, and GitHub into one launcher. For an Xcode project in Files, choose the folder containing the project and its sources, not the project bundle alone. XTool imports an owned copy. The original remains untouched. Ordinary stored/deflated project ZIPs are supported, up to 200 MiB compressed and 512 MiB expanded (64 MiB per file). Symbolic links and special files require preparation on a host.
 
-Account state survives closing the panel. Saved credentials are checked when you reopen the app; errors distinguish rejected tokens, permission problems and rate limits. A Keychain save failure leaves an authenticated session connected with an explicit warning that its token was not saved. **Continue with public repositories** temporarily stops using the token without deleting the saved credential. [GitHub token instructions](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+Recents remember the last opened project and GitHub branch through its checkout record. XTool also remembers each workspace's build target and SDK preference. Reopening does not download or silently swap an unavailable SDK.
 
-Enter `owner/repository` and a branch to import. Pull fetches an immutable commit snapshot and compares it with the previous snapshot. Signed-out public checkouts use commit-pinned raw downloads when available, so ordinary files do not consume one REST request each. Downloaded bytes must match the Git tree entry; unavailable or transformed files use the Git blob API. Local changes are preserved when the remote file is unchanged; conflicting local and remote edits stop the pull. Successful pulls retain backups in `.xtool/PullBackups`. Save/commit your work separately before major reorganizations.
+## GitHub and source control
 
-This is repository snapshot import/pull, not a full Git client: it does not push, merge branches, resolve submodules or materialize Git LFS pointers. Imports are limited to 2,000 regular files and 200 MB total (20 MB per blob); symlinks and submodules are rejected. Only supported Swift projects with the mobile build configuration can build on iPad. SwiftPM dependency graphs still need the existing host preparation workflow. File-to-directory conflicts may require a fresh import.
+Enter a repository homepage or owner/repository, then use **Browse branches** or type a branch. **Find build targets** reads Git tree metadata without downloading files. It shows candidate folders and whether a visible build description suggests an XTool build or a separate host. The actual Build Check runs after import.
+
+Import a selected folder, or **Fetch declared app inputs only** for an XTool manifest. The sparse option requires a self-contained manifest graph. It does not guess paths used by build flags or execute scripts. If the full root is too big, choose a smaller app folder. Rust, Flutter and SwiftPM source projects may need host tools; finding these files does not imply they build on iPad.
+
+Imports use a fixed commit. Signed-out public files use raw downloads where available and are checked against their Git blob IDs. A cancelled attempt can use cached verified blobs if the same commit and selection are retried. Folder snapshots support up to 2,000 regular files and 200 MB, skipping blobs over 20 MB only when explicitly shown before import. Git LFS objects, submodules and symbolic links are not materialized.
+
+A pull updates the selected scope and stops if remote updates would overwrite local edits. A different branch gets a separate managed project. Successful pulls retain backups in the workspace.
+
+**Review local changes & commits** shows tracked changes and supported new files, with text diffs for small files. New files and deletions start unselected. Prepare a commit to freeze the exact reviewed bytes on the iPad. Push is a separate, explicit confirmation and needs a repository-scoped token with Contents read/write. XTool stops if the remote base moves, never force-pushes, and requires a new feature branch when the open branch is default or protected. This is not full Git: no merge, rebase, submodule or Git LFS operations.
+
+Account state survives closing the panel. Private imports use a fine-grained token with Contents read, or an OAuth app with Device Flow enabled. OAuth needs the client ID, not an app secret. Save credentials in Keychain; failures are reported explicitly. [GitHub token instructions](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
 
 ## ChatGPT assistant
 

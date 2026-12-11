@@ -66,6 +66,17 @@ enum NativeArtifactChecks {
         try (archive + Data([0])).write(to: root.appendingPathComponent("truncated.a"))
         try reject("truncated.a", "malformed archive member")
         try reject("../escape.o", "project-relative")
+        let manifest = """
+        { "schemaVersion":1, "name":"Demo", "bundleIdentifier":"org.example.demo",
+          "deploymentTarget":"16.0", "executableTarget":"Demo",
+          "targets":[{"name":"Demo","sources":["Demo.swift"]}],
+          "nativeArtifacts":[{"language":"rust","path":"librust.a"},{"language":"zig","path":"simulator.o"}] }
+        """
+        try Data(manifest.utf8).write(to: root.appendingPathComponent(MobileAppManifest.filename))
+        let report = try MobileLibraryCompatibility.report(in: root)
+        guard report.map(\.status) == [.compatible, .incompatible], report.last?.detail.contains("iOS device") == true else {
+            throw Failure.unexpected("library compatibility report failed: \(report)")
+        }
     }
 
     enum Failure: Error {

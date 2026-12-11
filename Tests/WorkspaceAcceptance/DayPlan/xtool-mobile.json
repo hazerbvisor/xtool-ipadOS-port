@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "name": "DayPlan",
+  "bundleIdentifier": "sh.xtool.dayplan",
+  "deploymentTarget": "16.0",
+  "executableTarget": "DayPlan",
+  "frameworks": ["Foundation", "SwiftUI", "UIKit"],
+  "targets": [
+    {"name": "PlanningRules", "sources": ["Sources/PlanningRules/Rules.c"], "moduleMap": "Sources/PlanningRules/module.modulemap", "headerSearchPaths": ["Sources/PlanningRules"]},
+    {"name": "DayPlan", "sources": ["Sources/DayPlan"], "dependencies": ["PlanningRules"], "parseAsLibrary": true}
+  ],
+  "resources": [{"path": "Resources/tasks.json", "destination": "tasks.json"}]
+}

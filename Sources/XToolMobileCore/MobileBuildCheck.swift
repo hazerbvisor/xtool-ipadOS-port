@@ -67,7 +67,11 @@ public enum MobileBuildCheck {
     }
 
     public static func summary(in root: URL) -> String {
-        assess(root, relativePath: ".").summary
+        inspect(in: root).summary
+    }
+
+    public static func inspect(in root: URL) -> Entry {
+        assess(root, relativePath: ".")
     }
 
     /// Breadth-first discovery stays inside the selected folder and bounds
@@ -128,7 +132,7 @@ public enum MobileBuildCheck {
         if fm.fileExists(atPath: root.appendingPathComponent(".github/workflows").path) {
             hostConfigs.append("GitHub Actions configuration found; jobs are not started by Build Check.")
         }
-        if fm.fileExists(atPath: root.appendingPathComponent("codemagic.yaml").path) {
+        if ["codemagic.yaml", "codemagic.yml"].contains(where: { fm.fileExists(atPath: root.appendingPathComponent($0).path) }) {
             hostConfigs.append("Codemagic configuration found; run the desired workflow on your build host.")
         }
         func result(_ route: Route, _ detail: String) -> Entry {
@@ -142,6 +146,9 @@ public enum MobileBuildCheck {
                 }
                 let manifest = try JSONDecoder().decode(MobileAppManifest.self, from: Data(contentsOf: url))
                 _ = try manifest.allOrderedTargets()
+                if let swiftPM = try MobileSwiftPMPreparation.validateReceipt(in: root) {
+                    return result(.local, "\(manifest.name) · frozen SwiftPM graph · \(swiftPM.pinCount) pinned dependencies.")
+                }
                 return result(.local, "\(manifest.name) · iOS \(manifest.deploymentTarget) · unsigned IPA. Build inputs and SDK are validated at build time.")
             } catch {
                 return result(.setup, "Fix xtool-mobile.json: \(error)")
@@ -151,6 +158,11 @@ public enum MobileBuildCheck {
             do {
                 let manifest = try MobileXcodeProject.manifest(in: root)
                 return result(.local, "\(manifest.name) · iOS \(manifest.deploymentTarget) · unsigned IPA.")
+            } catch let issue as MobileXcodeProject.CompatibilityIssue {
+                switch issue {
+                case .needsHost(let detail): return result(.host, detail)
+                case .needsPreparation(let detail): return result(.setup, detail)
+                }
             } catch {
                 return result(.setup, "Use a Mac build or prepare this project: \(error)")
             }
@@ -158,7 +170,10 @@ public enum MobileBuildCheck {
         if names.contains(where: { $0.lowercased().hasSuffix(".xcworkspace") }) {
             return result(.host, "Xcode workspace detected. Open a supported standalone project or use a Mac build host.")
         }
-        if names.contains("Package.swift") { return result(.setup, "Prepare the SwiftPM build graph on a host first.") }
+        if names.contains("Package.swift") {
+            let assessment = MobileSwiftPMPreparation.inspect(in: root)
+            return result(assessment.declaresPluginsOrMacros ? .host : .setup, assessment.detail)
+        }
         if names.contains("Cargo.toml") { return result(.host, "Cargo project detected. Verify an iOS target and toolchain before expecting an IPA.") }
         if names.contains("pubspec.yaml") { return result(.host, "Dart/Flutter project detected. Use its normal toolchain and verify an iOS target.") }
         if !names.isDisjoint(with: ["build.gradle", "build.gradle.kts", "pom.xml"]) { return result(.host, "Gradle or Maven project detected. The project may not have an iOS target.") }

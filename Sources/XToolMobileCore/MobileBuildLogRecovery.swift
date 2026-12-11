@@ -1,10 +1,48 @@
 import Foundation
 
+public enum MobileBuildCacheMode: String, Hashable, Sendable {
+    case reuse, fresh
+}
+
+public struct MobileBuildEvent: Identifiable, Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case preparation, dependency, compile, link, package, verification, cache, success, failure, cancelled
+
+        static func phase(for title: String) -> Self {
+            if title.hasPrefix("Compiling ") { return .compile }
+            if title.hasPrefix("Linking ") { return .link }
+            if title.hasPrefix("Packaging ") { return .package }
+            if title.hasPrefix("Validating ") { return .verification }
+            if title.hasPrefix("Resolving ") { return .dependency }
+            return .preparation
+        }
+    }
+
+    public let id: UUID
+    public let timestamp: Date
+    public let kind: Kind
+    public let title: String
+
+    init(kind: Kind, title: String) {
+        self.id = UUID()
+        self.timestamp = Date()
+        self.kind = kind
+        self.title = title
+    }
+}
+
 public struct MobileRecoveredBuildLog: Sendable {
     public let reportURL: URL
     public let preview: String
     public let summary: String
     public let wasInterrupted: Bool
+    public let events: [MobileBuildEvent]
+
+    public var diagnostics: [MobileSourceDiagnostic] {
+        var seen: Set<MobileSourceDiagnostic> = []
+        return Array(MobileSourceDiagnostic.parse(preview)
+            .filter { $0.severity != "note" && seen.insert($0).inserted }.prefix(200))
+    }
 }
 
 /// Checkpoints survive process termination; no crash handler is needed.
@@ -109,6 +147,15 @@ public enum MobileBuildLogRecovery {
         defer { try? output.close() }
         func write(_ text: String) throws { try output.write(contentsOf: Data(text.utf8)) }
         try write("XTool saved build log\nProject build: \(directory.lastPathComponent)\n\(summary)\n")
+        let eventURL = directory.appendingPathComponent("build-events.jsonl")
+        let events = ((try? tail(of: eventURL)) ?? "").split(separator: "\n").compactMap { line in
+            try? JSONDecoder().decode(MobileBuildEvent.self, from: Data(line.utf8))
+        }.suffix(200)
+        if !events.isEmpty {
+            let formatter = ISO8601DateFormatter()
+            try write("\n===== Timeline =====\n")
+            for event in events { try write("\(formatter.string(from: event.timestamp)) · \(event.title)\n") }
+        }
         if interrupted {
             try write("An interrupted build does not establish whether the cause was a compiler crash, memory pressure, or the app being closed. Only diagnostics written before termination can be recovered.\n")
         }
@@ -131,7 +178,7 @@ public enum MobileBuildLogRecovery {
         if fm.fileExists(atPath: reportURL.path) { try fm.removeItem(at: reportURL) }
         try fm.moveItem(at: temporary, to: reportURL)
         return MobileRecoveredBuildLog(reportURL: reportURL, preview: try tail(of: reportURL),
-            summary: summary, wasInterrupted: interrupted)
+            summary: summary, wasInterrupted: interrupted, events: Array(events))
     }
 
     private static func tail(of url: URL) throws -> String {
@@ -147,6 +194,7 @@ public enum MobileBuildLogRecovery {
     private static func legacyStatus(_ text: String) -> Status {
         if text.contains("\nSUCCESS:") { return .succeeded }
         if text.contains("\nBUILD FAILED:") { return .failed }
+        if text.contains("\nBUILD CANCELLED") { return .cancelled }
         return .running
     }
 }

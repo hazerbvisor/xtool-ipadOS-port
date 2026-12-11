@@ -20,9 +20,29 @@ public struct PreparedToolchain: Sendable, Hashable {
     #endif
 
     public let root: URL
+    private let pinnedSDKName: String?
 
     public init(root: URL) {
+        self.init(root: root, pinnedSDKName: nil)
+    }
+
+    private init(root: URL, pinnedSDKName: String?) {
         self.root = root
+        self.pinnedSDKName = pinnedSDKName
+    }
+
+    /// Use an installed, compiler-compatible SDK without changing the global
+    /// activation marker. Invalid or missing pins never fall back silently.
+    public func usingInstalledSDK(named name: String, fileManager: FileManager = .default) throws -> Self {
+        guard !name.contains("/"), !name.contains("\\"), !name.contains("\0"),
+              name.hasPrefix("iPhoneOS"), name.hasSuffix(".sdk") else {
+            throw MobileBuildBackendError.toolchainInvalid("Invalid pinned iPhoneOS SDK name")
+        }
+        let candidate = sdkDirectory.appendingPathComponent(name, isDirectory: true)
+        if let blocker = activationBlocker(for: candidate, fileManager: fileManager) {
+            throw MobileBuildBackendError.toolchainInvalid("Pinned SDK \(name): \(blocker)")
+        }
+        return Self(root: root, pinnedSDKName: name)
     }
 
     /// Accept either the artifact-bundle root or the Developer folder itself.
@@ -65,6 +85,8 @@ public struct PreparedToolchain: Sendable, Hashable {
     public var preferrediPhoneOSSDKURL: URL {
         root.appendingPathComponent("XToolPreferredSDK.txt")
     }
+
+    var honorsInstalledSDKSelection: Bool { isXToolBundledRuntimeRoot || pinnedSDKName != nil }
 
     var isXToolBundledRuntimeRoot: Bool {
         root.lastPathComponent == Self.bundledRuntimeDirectoryName
@@ -355,6 +377,10 @@ public struct PreparedToolchain: Sendable, Hashable {
         let candidates = contents.filter {
             $0.pathExtension == "sdk" && $0.lastPathComponent.hasPrefix("iPhoneOS")
                 && (!isXToolBundledRuntimeRoot || (try? validateSDKLocation($0, fileManager: fileManager)) != nil)
+        }
+        if let pinnedSDKName {
+            _ = try usingInstalledSDK(named: pinnedSDKName, fileManager: fileManager)
+            return sdkDirectory.appendingPathComponent(pinnedSDKName, isDirectory: true)
         }
         if let preferredName = preferrediPhoneOSSDKName(fileManager: fileManager),
            let preferred = candidates.first(where: { $0.lastPathComponent == preferredName }) {

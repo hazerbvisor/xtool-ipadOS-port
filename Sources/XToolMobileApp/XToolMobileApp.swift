@@ -8,12 +8,35 @@ struct XToolMobileApp: App {
         WindowGroup {
             MobileIDEView()
                 .preferredColorScheme(.dark)
+                .tint(IDETheme.accent)
         }
     }
 }
 
 private struct MobileIDEView: View {
     private let capabilities = MobilePlatformCapabilities.current()
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private enum EditorPane: String, Identifiable {
+        case primary, secondary
+        var id: String { rawValue }
+        var title: String { self == .primary ? "Quick Open" : "Open in Second Editor" }
+    }
+
+    private enum OverlayPane: String, Identifiable {
+        case files, inspector
+        var id: String { rawValue }
+        var title: String { self == .files ? "Project Files" : "Inspector" }
+    }
+
+    private enum OverlayFollowUp {
+        case quickOpen(EditorPane)
+        case tools(tab: String, path: String)
+        case settings
+        case folder(FolderImportDestination)
+        case inspector
+        case previousBuildLog
+    }
 
     @XToolState private var project: MobileProject?
     @XToolState private var buildCheck = ""
@@ -29,8 +52,15 @@ private struct MobileIDEView: View {
     @XToolState private var projectScopeURL: URL?
     @XToolState private var toolchainScopeURL: URL?
     @XToolState private var toolchainSource = "None"
-    @XToolState private var showingProjectImporter = false
-    @XToolState private var showingToolchainImporter = false
+    private enum FolderImportDestination {
+        case project
+        case toolchain
+        case hostResult
+    }
+
+    @XToolState private var folderImportDestination: FolderImportDestination = .project
+    @XToolState private var showingFolderImporter = false
+    @XToolState private var folderImportError: String?
     @XToolState private var logLines: [String] = ["xtool mobile ready"]
     @XToolState private var attemptedBundledRuntimeDiscovery = false
     @XToolState private var attemptedCompilerEngineDiscovery = false
@@ -40,11 +70,36 @@ private struct MobileIDEView: View {
     @XToolState private var isBuildingProject = false
     @XToolState private var projectBuildProgress: MobileBuildProgress?
     @XToolState private var latestIPA: URL?
+    @XToolState private var latestArtifact: MobileProjectBuildOutput?
+    @XToolState private var buildEvents: [MobileBuildEvent] = []
+    @XToolState private var diagnosticsRoot: URL?
+    @XToolState private var doctorReport: MobileBuildDoctor.Report?
+    @XToolState private var doctorRequest = UUID()
+    @XToolState private var checkingDoctor = false
+    @XToolState private var projectSDK: MobileProjectSDKSelection.Selection?
+    @XToolState private var installedSDKChoices: [PreparedToolchain.InstalledSDK] = []
+    @XToolState private var sdkSelectionError: String?
+    @XToolState private var hostArtifact: MobileHostArtifactBundle?
+    @XToolState private var hostArtifactScopeURL: URL?
+    @XToolState private var isVerifyingHostArtifact = false
+    @XToolState private var showingHostArtifact = false
     @XToolState private var previousBuildLog: MobileRecoveredBuildLog?
     @XToolState private var showingPreviousBuildLog = false
     @XToolState private var attemptedBuildLogRecovery = false
     @XToolState private var showingTools = false
-    @XToolState private var showingGitHub = false
+    @XToolState private var showingWorkspaceLauncher = false
+    @XToolState private var launcherTab: IDEWorkspaceLauncherView.Tab = .open
+    @XToolState private var showingGitReview = false
+    @XToolState private var showingProjectSettings = false
+    @XToolState private var showingLibraryCompatibility = false
+    @XToolState private var showingSymbols = false
+    @XToolState private var initialSymbol = ""
+    @XToolState private var symbolOrigin: URL?
+    @XToolState private var symbolLine: Int?
+    @XToolState private var symbolColumn: Int?
+    @XToolState private var showingRunPreview = false
+    @AppStorage("xtool.workspace.lastOwned") private var lastOwnedWorkspace = ""
+    @XToolState private var attemptedWorkspaceRestore = false
     @XToolState private var showingAssistant = false
     @StateObject private var assistantClient = IDECodexChat()
     @StateObject private var githubClient = IDEGitHubClient()
@@ -54,10 +109,17 @@ private struct MobileIDEView: View {
     @XToolState private var findText = ""
     @XToolState private var replacement = ""
     @XToolState private var editorCommand: IDEEditorCommand?
-    @XToolState private var splitEditor = false
+    @AppStorage("xtool.workspace.split") private var splitEditor = false
+    @XToolState private var focusedEditorPane: EditorPane = .primary
+    @XToolState private var quickOpenPane: EditorPane?
+    @XToolState private var overlayPane: OverlayPane?
+    @XToolState private var overlayFollowUp: OverlayFollowUp?
+    @XToolState private var recentFileIDs: [URL] = []
+    @XToolState private var quickOpenIndex: [MobileQuickOpen.Entry] = []
+    @XToolState private var collapsedFolders: Set<URL> = []
     @XToolState private var secondDocumentID: URL?
-    @XToolState private var navigatorWidth: CGFloat = 245
-    @XToolState private var inspectorWidth: CGFloat = 270
+    @XToolState private var navigatorWidth: CGFloat = 226
+    @XToolState private var inspectorWidth: CGFloat = 252
     @XToolState private var consoleHeight: CGFloat = 215
     @XToolState private var diagnostics: [MobileSourceDiagnostic] = []
     @XToolState private var completionSymbols: [String] = []
@@ -66,55 +128,23 @@ private struct MobileIDEView: View {
     @XToolState private var totalSteps = 1
     @XToolState private var lastAIEdit: MobileWorkspaceTools.AppliedEdits?
 
-    @XToolState private var navigatorVisible = true
-    @XToolState private var inspectorVisible = true
-    @XToolState private var consoleVisible = true
+    @AppStorage("xtool.workspace.filesVisible") private var navigatorVisible = true
+    @AppStorage("xtool.workspace.inspectorVisible") private var inspectorVisible = false
+    @AppStorage("xtool.workspace.buildDockVisible") private var consoleVisible = false
     @XToolState private var navigatorSearch = ""
     @XToolState private var navigatorEntries: [IDEFileEntry] = []
     @XToolState private var documents: [IDEDocument] = []
     @XToolState private var activeDocumentID: URL?
     @XToolState private var selectedInspectorTab: InspectorTab = .file
-    @XToolState private var selectedConsoleTab: ConsoleTab = .build
 
     var body: some View {
-        VStack(spacing: 0) {
-            topToolbar
-            Divider()
-
-            HStack(spacing: 0) {
-                if navigatorVisible {
-                    navigatorPanel
-                        .frame(width: navigatorWidth)
-                    IDEResizeHandle(size: $navigatorWidth, maximum: 330)
-                }
-
-                VStack(spacing: 0) {
-                    editorTabs
-                    Divider()
-                    HStack(spacing: 1) {
-                        editorSurface
-                        if splitEditor { Divider(); secondaryEditor }
-                    }
-
-                    if consoleVisible {
-                        IDEResizeHandle(size: $consoleHeight, vertical: false, reversed: true, minimum: 100, maximum: 500)
-                        consolePanel
-                            .frame(height: consoleHeight)
-                    }
-                }
-
-                if inspectorVisible {
-                    IDEResizeHandle(size: $inspectorWidth, reversed: true, maximum: 330)
-                    inspectorPanel
-                        .frame(width: inspectorWidth)
-                }
-            }
-
-            Divider()
-            statusBar
+        GeometryReader { geometry in
+            workspaceLayout(in: geometry.size)
         }
-        .background(Color(uiColor: .systemBackground))
+        .foregroundStyle(IDETheme.ink)
+        .background(IDETheme.canvas.ignoresSafeArea())
         .onAppear {
+            restoreWorkspaceIfNeeded()
             if !attemptedBuildLogRecovery {
                 attemptedBuildLogRecovery = true
                 recoverPreviousBuildLog(automaticallyPresent: true)
@@ -122,23 +152,89 @@ private struct MobileIDEView: View {
             discoverCompilerEngineIfNeeded()
             discoverBundledRuntimeIfNeeded()
         }
+        // Use a single presenter so the two folder routes cannot compete.
         .fileImporter(
-            isPresented: $showingProjectImporter,
+            isPresented: $showingFolderImporter,
             allowedContentTypes: [.folder],
             allowsMultipleSelection: false
         ) { result in
-            importProject(result)
+            switch folderImportDestination {
+            case .project:
+                importProject(result)
+            case .toolchain:
+                importToolchain(result)
+            case .hostResult:
+                importHostResult(result)
+            }
         }
-        .fileImporter(
-            isPresented: $showingToolchainImporter,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            importToolchain(result)
+        .alert("Couldn’t Complete the Action", isPresented: Binding(
+            get: { folderImportError != nil },
+            set: { isPresented in if !isPresented { folderImportError = nil } }
+        )) {
+            Button("OK", role: .cancel) { folderImportError = nil }
+        } message: {
+            Text(folderImportError ?? "")
         }
         .sheet(isPresented: $showingTools) { workspaceToolsSheet }
-        .sheet(isPresented: $showingGitHub) { githubSheet }
+        .sheet(isPresented: $showingWorkspaceLauncher) { workspaceLauncher }
+        .sheet(isPresented: $showingGitReview) {
+            if let root = project?.root {
+                IDEGitReviewView(root: root, prepareMutation: saveAllDocuments, client: githubClient)
+            }
+        }
+        .sheet(isPresented: $showingProjectSettings) {
+            if let root = activeBuildRoot {
+                IDEProjectSettingsView(root: root, onSave: refreshFilesAfterMutation)
+            }
+        }
+        .sheet(isPresented: $showingLibraryCompatibility) {
+            if let root = activeBuildRoot { IDELibraryCompatibilitySheet(root: root) }
+        }
+        .sheet(isPresented: $showingSymbols) {
+            if let root = project?.root {
+                IDESymbolNavigator(root: root, drafts: projectChatFiles, initialQuery: initialSymbol,
+                    origin: symbolOrigin, line: symbolLine ?? 0, column: symbolColumn ?? 0,
+                    onOpen: { url, line, column in
+                        showingSymbols = false
+                        openLocation(url, line: line, column: column)
+                    })
+            }
+        }
+        .sheet(isPresented: $showingRunPreview) {
+            IDERunPreview(source: activeDocument?.text ?? "", filename: activeDocument?.title ?? "", latestIPA: latestIPA)
+        }
+        .sheet(isPresented: $showingHostArtifact, onDismiss: releaseHostArtifact) {
+            if let hostArtifact { IDEHostResultSheet(bundle: hostArtifact) }
+        }
         .sheet(isPresented: $showingAssistant) { assistantSheet }
+        .sheet(item: $quickOpenPane) { pane in
+            IDEQuickOpenView(
+                entries: quickOpenIndex, recent: recentFileIDs, heading: pane.title,
+                onOpen: { id in
+                    quickOpenPane = nil
+                    if let entry = navigatorEntries.first(where: { $0.id == id }) {
+                        openFile(entry, in: pane)
+                    }
+                },
+                onDismiss: { quickOpenPane = nil }
+            )
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $overlayPane, onDismiss: presentOverlayFollowUp) { pane in
+            NavigationStack {
+                Group {
+                    if pane == .files { navigatorPanel }
+                    else { inspectorPanel }
+                }
+                .navigationTitle(pane.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { overlayPane = nil }
+                    }
+                }
+            }
+        }
         .sheet(isPresented: $showingPreviousBuildLog) {
             NavigationStack {
                 VStack(alignment: .leading, spacing: 12) {
@@ -169,421 +265,743 @@ private struct MobileIDEView: View {
 
     // MARK: - IDE chrome
 
-    private var topToolbar: some View {
-        HStack(spacing: 10) {
-            Button {
-                navigatorVisible.toggle()
-            } label: {
-                Image(systemName: "sidebar.left")
-                    .frame(width: 30, height: 30)
-            }
-            .help("Toggle Project Navigator")
+    private func workspaceLayout(in size: CGSize) -> some View {
+        let canDockNavigator = size.width >= 730 && !dynamicTypeSize.isAccessibilitySize
+        let canDockInspector = size.width >= 1050 && !dynamicTypeSize.isAccessibilitySize
+        let hasNavigator = project != nil && navigatorVisible && canDockNavigator
+        let hasInspector = inspectorVisible && canDockInspector
+        let navigatorSize = min(navigatorWidth, size.width * 0.34)
+        let inspectorSize = min(inspectorWidth, size.width * 0.28)
+        let editorWidth = size.width - (hasNavigator ? navigatorSize + 8 : 0) - (hasInspector ? inspectorSize + 8 : 0)
+        let showDock = consoleVisible && (project != nil || isBuilding || logLines.count > 1)
+        let dockSize = min(consoleHeight, max(118, size.height * 0.38))
 
-            Button {
-                showingProjectImporter = true
-            } label: {
-                Image(systemName: "folder.badge.plus")
-                    .frame(width: 30, height: 30)
-            }
-            .help("Open Project")
+        return VStack(spacing: 0) {
+            topToolbar(
+                regular: size.width >= 920 && !dynamicTypeSize.isAccessibilitySize,
+                textualActions: size.width >= 500 && !dynamicTypeSize.isAccessibilitySize,
+                canDockNavigator: canDockNavigator,
+                canDockInspector: canDockInspector
+            )
+            dividerLine
 
-            Divider()
-                .frame(height: 24)
+            HStack(spacing: 0) {
+                if hasNavigator {
+                    navigatorPanel.frame(width: navigatorSize)
+                    IDEResizeHandle(size: $navigatorWidth, minimum: 175, maximum: 320)
+                }
 
-            Button {
-                runCurrentBuild()
-            } label: {
-                Group {
-                    if isBuilding {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "play.fill")
+                VStack(spacing: 0) {
+                    if !documents.isEmpty { editorTabs }
+                    editorWorkspace(width: editorWidth, height: size.height - (showDock ? dockSize : 0))
+                    if showDock {
+                        IDEResizeHandle(size: $consoleHeight, vertical: false, reversed: true, minimum: 120, maximum: 460)
+                        consolePanel.frame(height: dockSize)
                     }
                 }
-                .frame(width: 32, height: 32)
-            }
-            .disabled(toolchain == nil || compilerEngine == nil || isBuilding || scanningBuildRoutes)
-            .keyboardShortcut("b", modifiers: .command)
-            .help("Build Project and Export Unsigned IPA (⌘B)")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
 
-            Button {
-                saveActiveDocument()
-            } label: {
-                Image(systemName: "square.and.arrow.down")
-                    .frame(width: 30, height: 30)
-            }
-            .disabled(activeDocument == nil || activeDocument?.isDirty != true || isBuilding)
-            .keyboardShortcut("s", modifiers: .command)
-            .help("Save (⌘S)")
-
-            HStack(spacing: 7) {
-                Image(systemName: "hammer.fill")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(project?.name ?? "Compiler Bootstrap")
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                    Text("arm64 iOS")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                if hasInspector {
+                    IDEResizeHandle(size: $inspectorWidth, reversed: true, minimum: 215, maximum: 320)
+                    inspectorPanel.frame(width: inspectorSize)
                 }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 7))
-
-            Spacer()
-
-            Menu {
-                Button("Workspace tools") { toolsTab = "Files"; showingTools = true }
-                Button("Find in file") { findVisible.toggle() }.keyboardShortcut("f", modifiers: .command)
-                Button("Search project") { toolsTab = "Search"; showingTools = true }.keyboardShortcut("f", modifiers: [.command, .shift])
-                Button("Toggle split editor") { splitEditor.toggle(); secondDocumentID = documents.first(where: { $0.id != activeDocumentID })?.id ?? activeDocumentID }.keyboardShortcut("\\", modifiers: .command)
-                Button("Save all") { do { try saveAllDocuments() } catch { appendLog("Save failed: \(error)") } }.keyboardShortcut("s", modifiers: [.command, .shift])
-                Button("Close current file") { if let activeDocumentID { closeDocument(activeDocumentID) } }.keyboardShortcut("w", modifiers: .command)
-                Button("GitHub") { showingGitHub = true }
-                Button("Assistant") { showingAssistant = true }.keyboardShortcut("j", modifiers: [.command, .shift])
-            } label: { Image(systemName: "slider.horizontal.3").frame(width: 30, height: 30) }
-            .disabled(isBuilding)
-
-            ViewThatFits(in: .horizontal) {
-                connectionActions.labelStyle(.titleAndIcon)
-                connectionActions.labelStyle(.iconOnly)
             }
 
-            buildStatusPill
-
-            Button {
-                consoleVisible.toggle()
-            } label: {
-                Image(systemName: "rectangle.bottomthird.inset.filled")
-                    .frame(width: 30, height: 30)
-            }
-            .help("Toggle Debug Area")
-
-            Button {
-                inspectorVisible.toggle()
-            } label: {
-                Image(systemName: "sidebar.right")
-                    .frame(width: 30, height: 30)
-            }
-            .help("Toggle Inspector")
+            dividerLine
+            statusBar
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 12)
-        .frame(height: 52)
-        .background(.ultraThinMaterial)
     }
 
-    private var connectionActions: some View {
-        HStack(spacing: 8) {
-            Button { showingGitHub = true } label: { Label("GitHub", systemImage: "arrow.triangle.branch").frame(minHeight: 32) }
-                .help("GitHub repositories and account")
-            Button { showingAssistant = true } label: { Label("Assistant", systemImage: "bubble.left.and.bubble.right").frame(minHeight: 32) }
-                .help("Assistant chat and connection")
-        }.font(.caption.weight(.semibold)).buttonStyle(.bordered).disabled(isBuilding)
+    private var dividerLine: some View {
+        Rectangle().fill(IDETheme.border).frame(height: 1).accessibilityHidden(true)
     }
 
-    private var buildStatusPill: some View {
-        HStack(spacing: 7) {
-            Image(systemName: engineReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(engineReady ? .green : .orange)
-            Text(isBuilding ? "Building…" : (engineReady ? "Ready" : "Engine setup"))
-                .font(.caption.weight(.medium))
+    private func topToolbar(
+        regular: Bool, textualActions: Bool, canDockNavigator: Bool, canDockInspector: Bool
+    ) -> some View {
+        HStack(spacing: regular ? 8 : 2) {
+            IDEBrandMark(size: regular ? 34 : 28)
+                .padding(.trailing, regular ? 2 : 0)
+            if regular {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(project?.name ?? "XTool")
+                        .font(.headline.weight(.semibold)).lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(project == nil ? "MOBILE WORKSPACE" : "PROJECT WORKSPACE")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .tracking(0.65).foregroundStyle(IDETheme.muted).lineLimit(1)
+                }
+                .frame(maxWidth: 178, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+
+            if project != nil {
+                Button { toggleNavigator(docked: canDockNavigator) } label: {
+                    Image(systemName: "sidebar.left")
+                }
+                .buttonStyle(IDEChromeButton(selected: canDockNavigator ? navigatorVisible : overlayPane == .files))
+                .accessibilityLabel("Project Files")
+                .help("Show or hide project files")
+
+                Button { showQuickOpen(in: focusedEditorPane) } label: {
+                    if regular {
+                        Label("Quick Open", systemImage: "magnifyingglass")
+                    } else {
+                        Image(systemName: "magnifyingglass")
+                    }
+                }
+                .buttonStyle(IDEChromeButton())
+                .accessibilityLabel("Quick Open")
+                .help("Quick Open (⌘P)")
+                .keyboardShortcut("p", modifiers: .command)
+            }
+
+            if regular, !buildRoutes.isEmpty {
+                routeMenu
+            }
+
+            Spacer(minLength: 0)
+            Button { openWorkspaceLauncher() } label: {
+                if textualActions { Label("Open", systemImage: "folder") }
+                else { Image(systemName: "folder") }
+            }
+            .buttonStyle(IDEChromeButton(emphasis: .outlined))
+            .accessibilityLabel("Open Workspace")
+            .keyboardShortcut("o", modifiers: .command)
+            .disabled(isBuilding || assistantClient.busy || githubClient.busy)
+
+            Button { runCurrentBuild() } label: {
+                HStack(spacing: 6) {
+                    if isBuildingProject { ProgressView().controlSize(.small).tint(IDETheme.accentInk) }
+                    else { Image(systemName: "play.fill") }
+                    if textualActions { Text(isBuildingProject ? "Building" : "Build") }
+                }
+            }
+            .buttonStyle(IDEChromeButton(emphasis: .primary))
+            .accessibilityLabel(isBuildingProject ? "Building project" : "Build Project")
+            .keyboardShortcut("b", modifiers: .command)
+            .help("Build an unsigned IPA (⌘B)")
+            .disabled(project == nil || !nativePipelineReady || isBuilding || scanningBuildRoutes || githubClient.busy)
+
+            if regular {
+                Button { consoleVisible.toggle() } label: { Image(systemName: "rectangle.bottomthird.inset.filled") }
+                    .buttonStyle(IDEChromeButton(selected: consoleVisible))
+                    .accessibilityLabel(consoleVisible ? "Hide Build Dock" : "Show Build Dock")
+                Button { toggleInspector(docked: canDockInspector) } label: { Image(systemName: "sidebar.right") }
+                    .buttonStyle(IDEChromeButton(selected: canDockInspector ? inspectorVisible : overlayPane == .inspector))
+                    .accessibilityLabel("Inspector")
+            }
+
+            workspaceMenu(givesPanelActions: !regular, canDockInspector: canDockInspector)
         }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .background(.thinMaterial, in: Capsule())
+        .padding(.horizontal, regular ? 14 : 8)
+        .padding(.vertical, 5)
+        .frame(minHeight: 55)
+        .background(IDETheme.chrome)
+    }
+
+    private func workspaceMenu(givesPanelActions: Bool, canDockInspector: Bool) -> some View {
+        Menu {
+            Section("Workspace") {
+                Button("Open Folder Directly…", systemImage: "folder") { presentFolderImporter(.project) }
+                    .disabled(isBuilding || assistantClient.busy)
+                Button("Open from GitHub…", systemImage: "arrow.triangle.branch") { showWorkspaceLauncher(.github) }
+                    .disabled(isBuilding)
+                Button("Source Control", systemImage: "arrow.triangle.branch") { showingGitReview = true }
+                    .disabled(project == nil || isBuilding || githubClient.busy)
+                Button("Project Settings", systemImage: "gearshape") { openProjectSettings() }
+                    .disabled(project == nil || isBuilding)
+                Button("Host Build Result…", systemImage: "archivebox") { presentFolderImporter(.hostResult) }
+                    .disabled(isBuilding || isVerifyingHostArtifact)
+                Button("New Example App", systemImage: "plus.app") { createAppProject() }
+                    .disabled(isBuilding)
+                Button("Workspace Tools", systemImage: "slider.horizontal.3") { toolsTab = "Files"; showingTools = true }
+                    .disabled(isBuilding)
+                Button("SDK Manager", systemImage: "shippingbox") { toolsTab = "SDK"; showingTools = true }
+                    .disabled(isBuilding)
+                Button("Assistant", systemImage: "bubble.left.and.bubble.right") { showingAssistant = true }
+                    .keyboardShortcut("j", modifiers: [.command, .shift])
+                    .disabled(isBuilding)
+            }
+
+            Section("Editor") {
+                Button("Save File", systemImage: "square.and.arrow.down") { saveActiveDocument() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(activeDocument?.isDirty != true || isBuilding)
+                Button("Save All", systemImage: "square.and.arrow.down.on.square") {
+                    do { try saveAllDocuments() } catch { appendLog("Save failed: \(error)") }
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(isBuilding)
+                Button("Find in File", systemImage: "text.magnifyingglass") { findVisible.toggle() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(activeDocument == nil)
+                Button("Go to Symbol", systemImage: "function") { showSymbols() }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(project == nil)
+                Button("Run & Preview", systemImage: "macwindow") { showingRunPreview = true }
+                    .disabled(project == nil)
+                Button("Search Workspace", systemImage: "magnifyingglass") { toolsTab = "Search"; showingTools = true }
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .disabled(project == nil || isBuilding)
+                Button(splitEditor ? "Close Second Editor" : "Split Editor", systemImage: "rectangle.split.2x1") {
+                    toggleSplitEditor()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+                .disabled(project == nil)
+                Button("Close File", systemImage: "xmark") { if let id = focusedDocumentID { closeDocument(id) } }
+                    .keyboardShortcut("w", modifiers: .command)
+                    .disabled(activeDocument == nil)
+            }
+            Section("Build") {
+                Button("Open Build Doctor", systemImage: "stethoscope") { showBuildDetails() }
+                    .disabled(project == nil)
+                Button("Fresh Build", systemImage: "arrow.clockwise") { buildProjectIPA(cacheMode: .fresh) }
+                    .disabled(project == nil || !nativePipelineReady || isBuilding || scanningBuildRoutes || githubClient.busy)
+                Button("Check Prebuilt Libraries", systemImage: "shippingbox") { showingLibraryCompatibility = true }
+                    .disabled(project == nil || isBuilding)
+            }
+
+            if givesPanelActions {
+                Section("Panels") {
+                    Button(consoleVisible ? "Hide Build Dock" : "Show Build Dock", systemImage: "rectangle.bottomthird.inset.filled") {
+                        consoleVisible.toggle()
+                    }
+                    Button("Inspector", systemImage: "sidebar.right") { toggleInspector(docked: canDockInspector) }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(IDETheme.muted)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Workspace Actions")
+    }
+
+    private var selectedRoute: MobileBuildCheck.Entry? {
+        buildRoutes.first { $0.root == selectedBuildRoot }
+    }
+
+    private var routeMenu: some View {
+        Menu {
+            ForEach(buildRoutes) { entry in
+                Button {
+                    selectBuildRoute(entry)
+                } label: {
+                    Label(entry.relativePath == "." ? entry.root.lastPathComponent : entry.relativePath,
+                          systemImage: entry.root == selectedBuildRoot ? "checkmark" : "folder")
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "scope").foregroundStyle(IDETheme.accent)
+                Text(selectedRoute.map { $0.relativePath == "." ? $0.root.lastPathComponent : $0.relativePath } ?? "Target")
+                    .lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.up.chevron.down").font(.caption2)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(IDETheme.ink)
+            .padding(.horizontal, 9).frame(minHeight: 44).frame(maxWidth: 172)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Choose Build Target")
+        .disabled(isBuilding || scanningBuildRoutes)
+    }
+
+    private func toggleNavigator(docked: Bool) {
+        if docked { navigatorVisible.toggle() }
+        else { overlayPane = .files }
+    }
+
+    private func toggleInspector(docked: Bool) {
+        if docked { inspectorVisible.toggle() }
+        else { overlayPane = .inspector }
     }
 
     private var navigatorPanel: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("PROJECT")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.secondary)
+                Text("FILES")
+                    .font(.caption.weight(.bold)).tracking(1.05)
+                    .foregroundStyle(IDETheme.muted)
                 Spacer()
-                Button {
-                    showingProjectImporter = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.semibold))
+                Button { afterOverlay(.tools(tab: "Files", path: "")) } label: {
+                    Image(systemName: "ellipsis")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(IDEChromeButton())
+                .accessibilityLabel("File Actions")
+                .disabled(project == nil || isBuilding)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
+            .padding(.leading, 15)
+            .padding(.trailing, 5)
 
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Filter", text: $navigatorSearch)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+            HStack(spacing: 8) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.caption.weight(.semibold)).foregroundStyle(IDETheme.muted)
+                TextField("Filter files", text: $navigatorSearch)
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
             }
-            .padding(.horizontal, 9)
-            .frame(height: 29)
-            .background(Color(uiColor: .tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
-            .padding(.horizontal, 8)
-            .padding(.bottom, 7)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 38)
+            .background(IDETheme.raised, in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 11)
+            .padding(.bottom, 8)
+            dividerLine
 
-            Divider()
-
-            if project == nil {
-                VStack(spacing: 12) {
-                    Spacer()
-                    Image(systemName: "folder")
-                        .font(.system(size: 35))
-                        .foregroundStyle(.secondary)
-                    Text("Open a project")
-                        .font(.callout.weight(.medium))
-                    Text("Files appear here and open directly in the editor.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button("Open Project…") {
-                        showingProjectImporter = true
-                    }
-                    .buttonStyle(.bordered)
-                    Spacer()
+            if let project {
+                HStack(spacing: 7) {
+                    Image(systemName: "folder.fill").foregroundStyle(IDETheme.accent)
+                    Text(project.name).lineLimit(1).foregroundStyle(IDETheme.ink)
+                    Spacer(minLength: 2)
+                    if buildRoutes.count > 1 { routeMenu }
                 }
-                .padding(18)
-            } else {
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .accessibilityElement(children: .contain)
+
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "shippingbox.fill")
-                                .foregroundStyle(.secondary)
-                            Text(project?.name ?? "Project")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(height: 27)
-
-                        if let project {
-                            Text(buildCheck)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 9)
-                                .padding(.bottom, 5)
-                                .accessibilityLabel("Build Check: " + buildCheck)
-                                .contextMenu {
-                                    Button("Refresh Build Check") { checkBuildRoutes(for: project.root) }
-                                        .disabled(isBuilding || scanningBuildRoutes)
-                                }
-                            if buildRoutes.count > 1 {
-                                Menu {
-                                    ForEach(buildRoutes) { entry in
-                                        Button {
-                                            selectBuildRoute(entry)
-                                        } label: {
-                                            Label(entry.relativePath + " · " + entry.route.rawValue,
-                                                  systemImage: entry.root == selectedBuildRoot ? "checkmark" : "folder")
-                                        }
-                                    }
-                                } label: {
-                                    Label("Choose build target", systemImage: "arrow.triangle.branch")
-                                        .font(.caption)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 9)
-                                .padding(.bottom, 5)
-                                .disabled(isBuilding || scanningBuildRoutes)
-                            }
-                        }
-
+                    LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(filteredNavigatorEntries) { entry in
-                            Button {
-                                if !entry.isDirectory {
-                                    openFile(entry)
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Color.clear.frame(width: CGFloat(entry.depth) * 13, height: 1)
-                                    Image(systemName: entry.systemImage)
-                                        .frame(width: 15)
-                                        .foregroundStyle(entry.isDirectory ? .secondary : .primary)
-                                    Text(entry.name)
-                                        .font(.system(size: 12))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 8)
-                                .frame(height: 25)
-                                .contentShape(Rectangle())
-                                .background(activeDocumentID == entry.url ? Color.accentColor.opacity(0.20) : .clear)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("File actions…") { toolsPath = entry.relativePath; toolsTab = "Files"; showingTools = true }
-                            }
+                            navigatorRow(entry)
                         }
                     }
+                    .padding(.horizontal, 7)
+                    .padding(.bottom, 8)
+                }
+                dividerLine
+                Button { showBuildDetails() } label: {
+                    Label(buildStatusTitle, systemImage: buildStatusSymbol)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(buildStatusColor)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(IDEChromeButton())
+                .padding(.horizontal, 5)
+                .help(buildCheck)
+                .accessibilityHint("Shows Build Check and compiler settings")
+                .contextMenu {
+                    Button("Refresh Build Check") { checkBuildRoutes(for: project.root) }
+                        .disabled(isBuilding || scanningBuildRoutes)
+                }
+            } else {
+                Text("Open a workspace to browse its files.")
+                    .font(.subheadline).foregroundStyle(IDETheme.muted).padding(15)
+                Spacer()
+            }
+        }
+        .frame(maxHeight: .infinity)
+        .background(IDETheme.panel)
+    }
+
+    private func navigatorRow(_ entry: IDEFileEntry) -> some View {
+        let selected = focusedDocumentID == entry.id
+        return Button {
+            if entry.isDirectory {
+                if collapsedFolders.contains(entry.id) { collapsedFolders.remove(entry.id) }
+                else { collapsedFolders.insert(entry.id) }
+            } else {
+                if overlayPane == .files { overlayPane = nil }
+                openFile(entry, in: focusedEditorPane)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Color.clear.frame(width: CGFloat(min(entry.depth, 9)) * 8, height: 1)
+                Image(systemName: entry.isDirectory ? (collapsedFolders.contains(entry.id) ? "chevron.right" : "chevron.down") : entry.systemImage)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(entry.isDirectory ? IDETheme.muted : IDETheme.accent)
+                    .frame(width: 17)
+                Text(entry.name)
+                    .font(.caption.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(IDETheme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 7)
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
+            .background(selected ? IDETheme.accent.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(entry.isDirectory
+            ? (collapsedFolders.contains(entry.id) ? "Expand folder" : "Collapse folder")
+            : "Opens in the focused editor")
+        .contextMenu {
+            Button("File Actions…") { afterOverlay(.tools(tab: "Files", path: entry.relativePath)) }
+                .disabled(isBuilding)
+            if !entry.isDirectory {
+                Button("Open in Second Editor") {
+                    overlayPane = nil
+                    splitEditor = true
+                    openFile(entry, in: .secondary)
                 }
             }
         }
-        .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    private var buildStatusTitle: String {
+        if isBuildingProject { return buildPhase.isEmpty ? "Building" : buildPhase }
+        if isPreparingBundledRuntime { return "Preparing SDK" }
+        if isVerifyingHostArtifact { return "Verifying host result" }
+        if scanningBuildRoutes { return "Checking targets" }
+        if project == nil { return engineReady ? "Compiler ready" : "Compiler setup" }
+        if !engineReady { return "Compiler setup" }
+        if latestIPA != nil { return "IPA ready" }
+        return selectedRoute?.route.rawValue ?? "Build Check"
+    }
+
+    private var buildStatusSymbol: String {
+        if isBuilding || scanningBuildRoutes { return "gearshape.2" }
+        if !engineReady { return "exclamationmark.circle" }
+        if latestIPA != nil || selectedRoute?.permitsLocalBuild == true || project == nil { return "checkmark.circle" }
+        return "info.circle"
+    }
+
+    private var buildStatusColor: Color {
+        if isBuilding || scanningBuildRoutes { return IDETheme.accent }
+        if !engineReady { return IDETheme.warning }
+        if latestIPA != nil || selectedRoute?.permitsLocalBuild == true || project == nil { return IDETheme.success }
+        return IDETheme.muted
+    }
+
+    private var activeBuildRoot: URL? { selectedBuildRoot ?? project?.root }
+
+    private func showBuildDetails() {
+        selectedInspectorTab = .build
+        checkDoctor()
+        // Use the sheet for this explicit detail action; the normal inspector
+        // toggle still keeps the docked pane persistent on wide iPad windows.
+        if overlayPane != .inspector { afterOverlay(.inspector) }
+    }
+
+    private func afterOverlay(_ action: OverlayFollowUp) {
+        if overlayPane != nil {
+            overlayFollowUp = action
+            overlayPane = nil
+        } else {
+            runOverlayFollowUp(action)
+        }
+    }
+
+    private func presentOverlayFollowUp() {
+        guard let queued = overlayFollowUp else { return }
+        overlayFollowUp = nil
+        runOverlayFollowUp(queued)
+    }
+
+    private func runOverlayFollowUp(_ action: OverlayFollowUp) {
+        switch action {
+        case .quickOpen(let pane):
+            quickOpenPane = pane
+        case .tools(let tab, let path):
+            toolsTab = tab
+            toolsPath = path
+            showingTools = true
+        case .settings:
+            showingProjectSettings = true
+        case .folder(let destination):
+            presentFolderImporter(destination)
+        case .inspector:
+            overlayPane = .inspector
+        case .previousBuildLog:
+            showingPreviousBuildLog = true
+        }
     }
 
     private var editorTabs: some View {
-        HStack(spacing: 0) {
-            if documents.isEmpty {
-                Text("No Editor")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 14)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 1) {
+                ForEach(documents) { document in
+                    let selected = focusedDocumentID == document.id
                     HStack(spacing: 0) {
-                        ForEach(documents) { document in
-                            Button {
-                                activeDocumentID = document.id
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: document.language == .swift ? "swift" : "chevron.left.forwardslash.chevron.right")
-                                        .font(.caption)
-                                    Text(document.title)
-                                        .font(.system(size: 12, weight: activeDocumentID == document.id ? .medium : .regular))
-                                    if document.isDirty {
-                                        Circle()
-                                            .frame(width: 6, height: 6)
-                                    }
-                                    Button {
-                                        closeDocument(document.id)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 8, weight: .bold))
-                                            .frame(width: 16, height: 16)
-                                    }
-                                    .buttonStyle(.plain)
+                        Button {
+                            assignDocument(document.id, to: focusedEditorPane)
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: document.language == .swift ? "swift" : "doc.text")
+                                    .foregroundStyle(IDETheme.accent)
+                                Text(document.title).lineLimit(1)
+                                if document.isDirty {
+                                    Circle().fill(IDETheme.warning).frame(width: 6, height: 6)
+                                        .accessibilityLabel("Unsaved")
                                 }
-                                .padding(.horizontal, 10)
-                                .frame(height: 35)
-                                .background(activeDocumentID == document.id ? Color(uiColor: .secondarySystemBackground) : Color.clear)
-                                .contentShape(Rectangle())
+                            }
+                            .font(.caption.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? IDETheme.ink : IDETheme.muted)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 43)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .contextMenu {
+                            Button("Open in Second Editor") {
+                                splitEditor = true
+                                assignDocument(document.id, to: .secondary)
+                            }
+                            Button("Close \(document.title)") { closeDocument(document.id) }
+                        }
+
+                        if selected {
+                            Button { closeDocument(document.id) } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(IDETheme.muted)
+                                    .frame(width: 39, height: 43)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            Divider()
-                                .frame(height: 35)
+                            .accessibilityLabel("Close \(document.title)")
                         }
                     }
+                    .overlay(alignment: .bottom) {
+                        if selected {
+                            Rectangle().fill(IDETheme.accent).frame(height: 2).accessibilityHidden(true)
+                        }
+                    }
+                    .background(selected ? IDETheme.editor : .clear)
                 }
             }
-            Spacer(minLength: 0)
+            .padding(.horizontal, 8)
         }
-        .frame(height: 35)
-        .background(Color(uiColor: .tertiarySystemBackground))
+        .background(IDETheme.chrome)
+        .overlay(alignment: .bottom) { dividerLine }
     }
 
     @ViewBuilder
-    private var editorSurface: some View {
-        if let document = activeDocument {
+    private func editorWorkspace(width: CGFloat, height: CGFloat) -> some View {
+        if project == nil && documents.isEmpty {
+            welcomeWorkspace
+        } else if splitEditor, project != nil, height >= 380 {
+            let horizontal = width >= 640
+            let axes = horizontal ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            axes {
+                editorPane(.primary, document: document(for: activeDocumentID))
+                if horizontal { Rectangle().fill(IDETheme.border).frame(width: 1) }
+                else { dividerLine }
+                editorPane(.secondary, document: document(for: secondDocumentID))
+            }
+        } else if splitEditor && project != nil {
             VStack(spacing: 0) {
-                HStack(spacing: 5) {
-                    Image(systemName: "shippingbox")
-                        .font(.caption2)
-                    Text(project?.name ?? "CompilerProbe")
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8))
-                    Text(document.title)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Text(document.language.rawValue)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 0) {
+                    Button("First Editor") { focusEditor(.primary) }
+                        .buttonStyle(IDEChromeButton(selected: focusedEditorPane == .primary))
+                    Button("Second Editor") { focusEditor(.secondary) }
+                        .buttonStyle(IDEChromeButton(selected: focusedEditorPane == .secondary))
+                    Spacer(minLength: 0)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .frame(height: 29)
-                .background(Color(uiColor: .secondarySystemBackground))
-
-                IDECodeEditor(
-                    text: activeTextBinding,
-                    language: document.language,
-                    command: editorCommand,
-                    symbols: completionSymbols,
-                    diagnostics: diagnosticsFor(document.url),
-                    editable: !githubClient.busy
-                )
-                if findVisible { findBar }
-                ForEach(diagnosticsFor(document.url).prefix(4)) { diagnostic in
-                    Button { editorCommand = IDEEditorCommand(action: .jump(diagnostic.line, diagnostic.column)) } label: {
-                        Text("Line \(diagnostic.line): \(diagnostic.message)").font(.caption).foregroundStyle(diagnostic.severity == "error" ? .red : .orange).lineLimit(2)
-                    }
-                }
+                .padding(.horizontal, 8)
+                .background(IDETheme.chrome)
+                editorPane(focusedEditorPane, document: activeDocument)
             }
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Image(systemName: "hammer.fill").font(.system(size: 36)).foregroundStyle(.cyan)
-                        .padding(18).background(Color.cyan.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
-                    Text(project == nil ? "Your next app starts here" : "Ready when you are").font(.largeTitle.bold())
-                    Text(project == nil ? "Open a project, bring in code from GitHub, or start with a working example." : "Choose a source file in the navigator to start editing.")
-                        .foregroundStyle(.secondary)
-                    VStack(spacing: 12) {
-                        welcomeAction("Open project", detail: "Choose a folder from Files", symbol: "folder") { showingProjectImporter = true }
-                        welcomeAction("Import from GitHub", detail: "Public repositories work without signing in", symbol: "arrow.triangle.branch") { showingGitHub = true }
-                        welcomeAction("Create example app", detail: "A small Swift app ready to build", symbol: "plus.app") { createAppProject() }
-                        welcomeAction("Open assistant", detail: "Connect your Codex host and chat about your code", symbol: "bubble.left.and.bubble.right") { showingAssistant = true }
-                    }
-                    Button("Open compiler probe") { prepareHelloCompilerJob(openInEditor: true) }.font(.caption).disabled(toolchain == nil)
-                }.frame(maxWidth: 560, alignment: .leading).padding(32).frame(maxWidth: .infinity)
-            }.background(Color(uiColor: .systemGroupedBackground))
+            editorPane(.primary, document: document(for: activeDocumentID))
         }
     }
 
-    private func welcomeAction(_ title: String, detail: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: symbol).font(.title3).foregroundStyle(.cyan).frame(width: 28)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.headline).foregroundStyle(.primary)
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
+    @ViewBuilder
+    private func editorPane(_ pane: EditorPane, document: IDEDocument?) -> some View {
+        VStack(spacing: 0) {
+            if document != nil || splitEditor {
+                HStack(spacing: 6) {
+                    Button {
+                        focusEditor(pane)
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "doc.text")
+                                .foregroundStyle(focusedEditorPane == pane ? IDETheme.accent : IDETheme.muted)
+                            Text(document.map(documentPath) ?? (pane == .primary ? "First Editor" : "Second Editor"))
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(IDETheme.muted)
+                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(document?.title ?? (pane == .primary ? "First Editor" : "Second Editor"))
+                    .accessibilityHint("Focuses this editor pane")
+                    if let document {
+                        Button {
+                            focusEditor(pane)
+                            saveActiveDocument()
+                        } label: { Image(systemName: "square.and.arrow.down") }
+                        .buttonStyle(IDEChromeButton())
+                        .accessibilityLabel("Save \(document.title)")
+                        .disabled(!document.isDirty || isBuilding)
+                    }
+                    if splitEditor {
+                        Button { showQuickOpen(in: pane) } label: { Image(systemName: "magnifyingglass") }
+                            .buttonStyle(IDEChromeButton())
+                            .accessibilityLabel(pane == .primary ? "Open in First Editor" : "Open in Second Editor")
+                    }
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-        }.buttonStyle(.plain).disabled(isBuilding)
+                .padding(.horizontal, 12)
+                .background(IDETheme.panel)
+                dividerLine
+            }
+
+            if let document {
+                IDECodeEditor(
+                    text: textBinding(for: document.id),
+                    language: document.language,
+                    command: focusedDocumentID == document.id ? editorCommand : nil,
+                    symbols: completionSymbols,
+                    diagnostics: diagnosticsFor(document.url),
+                    editable: !githubClient.busy,
+                    onLookupAt: { word, line, column in
+                        showSymbols(word, origin: document.url, line: line, column: column)
+                    },
+                    onBeginEditing: { focusEditor(pane) }
+                )
+                .id(document.id)
+                if focusedEditorPane == pane, findVisible { findBar }
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    Image(systemName: pane == .primary ? "doc.text.magnifyingglass" : "rectangle.split.2x1")
+                        .font(.title2).foregroundStyle(IDETheme.accent)
+                    Text(pane == .primary ? "Open a source file" : "Choose a file for this pane")
+                        .font(.title3.weight(.semibold))
+                    Text(pane == .primary
+                         ? "Browse the project files or use Quick Open to jump straight to a name."
+                         : "Compare or edit two different files without leaving the workspace.")
+                        .font(.subheadline)
+                        .foregroundStyle(IDETheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button { showQuickOpen(in: pane) } label: {
+                        Label("Quick Open", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(IDEChromeButton(emphasis: .outlined))
+                }
+                .padding(22)
+                .frame(maxWidth: 380, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(IDETheme.editor)
+    }
+
+    private var welcomeWorkspace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 17) {
+                IDEBrandMark(size: 60)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("XTOOL MOBILE")
+                        .font(.system(.caption, design: .monospaced).weight(.bold))
+                        .tracking(2.1)
+                        .foregroundStyle(IDETheme.accent)
+                    Text("Open a workspace")
+                        .font(.system(.largeTitle, design: .default, weight: .bold))
+                        .foregroundStyle(IDETheme.ink)
+                    Text("Edit your project on iPad. Build an unsigned IPA with a compatible SDK and compiler.")
+                        .font(.body)
+                        .foregroundStyle(IDETheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { welcomeButtons }
+                    VStack(alignment: .leading, spacing: 8) { welcomeButtons }
+                }
+                .padding(.top, 4)
+
+                dividerLine.padding(.top, 9)
+
+                Button {
+                    toolsTab = "SDK"
+                    showingTools = true
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Image(systemName: buildStatusSymbol)
+                            .foregroundStyle(buildStatusColor)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(engineReady ? "Compiler ready" : "Compiler & SDK")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(IDETheme.ink)
+                            Text(toolchain.map(sdkDisplayName) ?? "Manage the SDK used for local builds")
+                                .font(.caption).foregroundStyle(IDETheme.muted)
+                        }
+                        Spacer(minLength: 5)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold)).foregroundStyle(IDETheme.muted)
+                    }
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isBuilding)
+                .accessibilityElement(children: .combine)
+            }
+            .frame(maxWidth: 510, alignment: .leading)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 38)
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(IDETheme.canvas)
+    }
+
+    @ViewBuilder
+    private var welcomeButtons: some View {
+        Button(action: openWorkspaceLauncher) {
+            Label("Open Workspace", systemImage: "folder")
+        }
+        .buttonStyle(IDEChromeButton(emphasis: .primary))
+        .disabled(isBuilding || assistantClient.busy || githubClient.busy)
+        Button("New Example", systemImage: "plus.app", action: createAppProject)
+            .buttonStyle(IDEChromeButton(emphasis: .outlined))
+            .disabled(isBuilding)
+    }
+
+    private func document(for id: URL?) -> IDEDocument? {
+        guard let id else { return nil }
+        return documents.first { $0.id == id }
+    }
+
+    private func documentPath(_ document: IDEDocument) -> String {
+        navigatorEntries.first { $0.id == document.id }?.relativePath ?? document.title
     }
 
     private var inspectorPanel: some View {
-        VStack(spacing: 0) {
-            Picker("Inspector", selection: $selectedInspectorTab) {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("INSPECTOR")
+                .font(.caption.weight(.bold)).tracking(1.0)
+                .foregroundStyle(IDETheme.muted)
+                .padding(.horizontal, 15)
+                .padding(.top, 14)
+                .padding(.bottom, 5)
+
+            Picker("Inspector Section", selection: $selectedInspectorTab) {
                 ForEach(InspectorTab.allCases) { tab in
-                    Image(systemName: tab.systemImage)
-                        .tag(tab)
+                    Label(tab.rawValue, systemImage: tab.systemImage).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
-            .padding(8)
+            .padding(.horizontal, 11)
+            .padding(.bottom, 11)
 
-            Divider()
-
+            dividerLine
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     switch selectedInspectorTab {
-                    case .file:
-                        fileInspector
-                    case .target:
-                        targetInspector
-                    case .build:
-                        buildInspector
+                    case .file: fileInspector
+                    case .target: targetInspector
+                    case .build: buildInspector
                     }
                 }
-                .padding(12)
+                .padding(15)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Color(uiColor: .secondarySystemBackground))
+        .background(IDETheme.panel)
     }
 
     @ViewBuilder
@@ -613,9 +1031,20 @@ private struct MobileIDEView: View {
         inspectorHeading("Target")
         inspectorRow("Architecture", capabilities.architecture)
         inspectorRow("Platform", capabilities.isRunningOnIOSFamily ? "iOS / iPadOS" : "Unknown")
-        inspectorRow("Deployment", "iOS 16.0")
         inspectorRow("SDK", toolchain.map(sdkDisplayName) ?? "Preparing…")
         inspectorRow("SDK Source", toolchainSource)
+        if let root = activeBuildRoot {
+            IDEProjectSDKPicker(
+                sdkName: projectSDK?.sdkName,
+                previousSDKName: projectSDK?.previousSDKName,
+                canRollback: projectSDK?.canRollback == true,
+                choices: installedSDKChoices,
+                message: sdkSelectionError,
+                onSelect: { setProjectSDK($0, in: root) },
+                onRollback: { rollBackProjectSDK(in: root) }
+            )
+            .disabled(isBuilding || toolchain == nil)
+        }
 
         Divider()
         inspectorHeading("Compiler Engine")
@@ -627,15 +1056,17 @@ private struct MobileIDEView: View {
 
     @ViewBuilder
     private var buildInspector: some View {
-        inspectorHeading("Build Tools")
-        Button {
-            createAppProject()
-        } label: {
-            Label("New Example App", systemImage: "doc.badge.plus")
-                .frame(maxWidth: .infinity, alignment: .leading)
+        inspectorHeading("Build & Export")
+        if project != nil {
+            IDEBuildDoctorCard(report: doctorReport, onReview: openProjectSettings,
+                onImportSDK: { afterOverlay(.tools(tab: "SDK", path: "")) })
+            if checkingDoctor { ProgressView("Checking build inputs…").font(.caption) }
+            else {
+                Button("Refresh Build Check", systemImage: "arrow.clockwise") { checkDoctor() }
+                    .buttonStyle(IDEChromeButton())
+                    .disabled(isBuilding || selectedRoute == nil)
+            }
         }
-        .buttonStyle(.bordered)
-        .disabled(isBuilding)
 
         Button {
             buildProjectIPA()
@@ -646,14 +1077,16 @@ private struct MobileIDEView: View {
         .buttonStyle(.borderedProminent)
         .disabled(project == nil || !nativePipelineReady || isBuilding || scanningBuildRoutes)
 
-        if let latestIPA {
-            ShareLink(item: latestIPA) {
-                Label("Export Unsigned IPA…", systemImage: "square.and.arrow.up")
+        if let latestArtifact {
+            if isBuildingProject || buildEvents.last?.kind == .failure || buildEvents.last?.kind == .cancelled {
+                Text("Previous successful build")
+                    .font(.caption.weight(.semibold)).foregroundStyle(IDETheme.muted)
             }
+            IDEBuildArtifactCard(artifact: latestArtifact)
         }
         if previousBuildLog != nil {
             Button {
-                showingPreviousBuildLog = true
+                afterOverlay(.previousBuildLog)
             } label: {
                 Label("Previous Build Log", systemImage: "doc.text.magnifyingglass")
             }
@@ -703,7 +1136,7 @@ private struct MobileIDEView: View {
         .disabled(!nativePipelineReady || isBuilding)
 
         Button {
-            showingToolchainImporter = true
+            afterOverlay(.folder(.toolchain))
         } label: {
             Label("Import Darwin SDK…", systemImage: "shippingbox")
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -715,7 +1148,9 @@ private struct MobileIDEView: View {
     private func inspectorHeading(_ title: String) -> some View {
         Text(title.uppercased())
             .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(IDETheme.muted)
+            .tracking(0.75)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func inspectorRow(_ title: String, _ value: String) -> some View {
@@ -731,82 +1166,60 @@ private struct MobileIDEView: View {
     }
 
     private var consolePanel: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Picker("Console", selection: $selectedConsoleTab) {
-                    ForEach(ConsoleTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 190)
-
-                Spacer()
-
-                if isBuilding {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(buildPhase.isEmpty ? "Building" : buildPhase)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .foregroundStyle(.secondary)
-                }
-
-                Button {
-                    logLines.removeAll(keepingCapacity: true)
-                    appendLog("console cleared")
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.plain)
+        IDEBuildCockpit(
+            phase: buildPhase, isBuilding: isBuildingProject, completedSteps: completedSteps,
+            totalSteps: totalSteps, events: buildEvents, diagnostics: diagnostics,
+            output: logLines.joined(separator: "\n"), artifact: latestArtifact,
+            savedLog: previousBuildLog,
+            onOpenDiagnostic: openDiagnostic,
+            onOpenSavedLog: { if previousBuildLog != nil { showingPreviousBuildLog = true } },
+            onCancel: {
+                projectBuildProgress?.cancel()
+                appendLog("Cancellation requested; the current step will finish before stopping.")
+            },
+            onClear: {
+                logLines.removeAll(keepingCapacity: true)
+                buildEvents.removeAll(keepingCapacity: true)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(Color(uiColor: .tertiarySystemBackground))
-
-            if isBuildingProject {
-                ProgressView(value: Double(completedSteps), total: Double(max(1, totalSteps))).padding(.horizontal)
-            }
-            if selectedConsoleTab == .issues {
-                List(diagnostics) { diagnostic in
-                    Button { openDiagnostic(diagnostic) } label: {
-                        Text("\(URL(fileURLWithPath: diagnostic.path).lastPathComponent):\(diagnostic.line) · \(diagnostic.message)")
-                            .font(.system(size: 12, design: .monospaced)).foregroundStyle(diagnostic.severity == "error" ? .red : .orange)
-                    }
-                }
-            } else { ScrollView {
-                Text(consoleText)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(uiColor: .secondarySystemBackground))
-            }
-        }
+        )
     }
 
     private var statusBar: some View {
-        HStack(spacing: 14) {
-            Label(engineReady ? "Compiler Ready" : "Compiler Setup", systemImage: engineReady ? "checkmark.circle" : "gear")
-            Text("arm64")
-            Text("iOS 16.0+")
+        HStack(spacing: 12) {
+            Button { showBuildDetails() } label: {
+                IDEStatusText(title: buildStatusTitle, symbol: buildStatusSymbol, color: buildStatusColor)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens compiler and build details")
+
             if let toolchain {
                 Text(sdkDisplayName(toolchain))
+                    .lineLimit(1).truncationMode(.middle)
+                    .accessibilityLabel("SDK \(sdkDisplayName(toolchain))")
             }
-            Spacer()
+            Spacer(minLength: 3)
             if let activeDocument {
-                Text(activeDocument.language.rawValue.uppercased())
-                Text(activeDocument.isDirty ? "Modified" : "Saved")
+                Text(activeDocument.isDirty ? "Unsaved" : "Saved")
+                    .foregroundStyle(activeDocument.isDirty ? IDETheme.warning : IDETheme.muted)
+                    .lineLimit(1)
             }
-            Text("UTF-8")
+            if latestIPA != nil {
+                Button {
+                    consoleVisible = true
+                } label: {
+                    IDEStatusText(title: "IPA Ready", symbol: "square.and.arrow.up", color: IDETheme.success)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Build Export")
+            }
         }
-        .font(.system(size: 10.5))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 10)
-        .frame(height: 24)
-        .background(.ultraThinMaterial)
+        .font(.caption)
+        .foregroundStyle(IDETheme.muted)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 36)
+        .background(IDETheme.chrome)
     }
 
     // MARK: - Editor state
@@ -826,7 +1239,11 @@ private struct MobileIDEView: View {
                         toolchain = runtime
                         toolchainSource = "Managed runtime"
                         helloPlan = nil
-                        latestIPA = nil
+                        invalidateLatestBuild()
+                        if let project {
+                            IDEWorkspacePersistence.recordSDK(sdkDisplayName(runtime), in: project.root)
+                        }
+                        refreshProjectSDK()
                         appendLog("Managed SDK active: \(sdkDisplayName(runtime))")
                     } else {
                         appendLog("Managed SDK saved. Builds still use the external SDK selected from Files.")
@@ -840,13 +1257,20 @@ private struct MobileIDEView: View {
                 } }
         }
     }
-    private var githubSheet: some View {
-        NavigationStack {
-            IDEGitHubView(projectRoot: project?.root, prepareMutation: saveAllDocuments,
-                onOpen: { url in showingGitHub = false; importProject(.success([url])) }, client: githubClient)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingGitHub = false } } }
-        }
+    private var workspaceLauncher: some View {
+        IDEWorkspaceLauncherView(currentRoot: project?.root, prepareMutation: saveAllDocuments,
+            onOpen: { url in
+                showingWorkspaceLauncher = false
+                importProject(.success([url]))
+            },
+            onNewExample: {
+                showingWorkspaceLauncher = false
+                createAppProject()
+            },
+            onClose: { showingWorkspaceLauncher = false },
+            client: githubClient, startTab: launcherTab)
     }
+
     private var assistantSheet: some View {
         NavigationStack {
             IDEAssistantView(root: project?.root, files: projectChatFiles,
@@ -872,18 +1296,6 @@ private struct MobileIDEView: View {
             Button { findVisible = false } label: { Image(systemName: "xmark") }
         }.font(.caption).padding(8)
     }
-    @ViewBuilder private var secondaryEditor: some View {
-        VStack {
-            Picker("Second editor", selection: $secondDocumentID) {
-                Text("Choose a file").tag(nil as URL?)
-                ForEach(documents) { document in Text(document.title).tag(Optional(document.id)) }
-            }
-            if let id = secondDocumentID, let document = documents.first(where: { $0.id == id }) {
-                IDECodeEditor(text: textBinding(for: id), language: document.language,
-                    symbols: completionSymbols, diagnostics: diagnosticsFor(document.url), editable: !githubClient.busy).id(id)
-            } else { Text("Open a second file to edit side by side.").foregroundStyle(.secondary); Spacer() }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
     private func textBinding(for id: URL) -> Binding<String> {
         Binding(get: { documents.first(where: { $0.id == id })?.text ?? "" }, set: { text in
             guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
@@ -892,20 +1304,25 @@ private struct MobileIDEView: View {
     }
     private func diagnosticsFor(_ url: URL) -> [MobileSourceDiagnostic] {
         diagnostics.filter { diagnostic in
-            let source = diagnostic.path.hasPrefix("/") ? URL(fileURLWithPath: diagnostic.path) : project?.root.appendingPathComponent(diagnostic.path)
-            return source?.resolvingSymlinksInPath() == url.resolvingSymlinksInPath()
+            guard let root = diagnosticsRoot ?? activeBuildRoot else { return false }
+            return diagnostic.sourceURL(in: root)?.resolvingSymlinksInPath() == url.resolvingSymlinksInPath()
         }
     }
     private func openDiagnostic(_ diagnostic: MobileSourceDiagnostic) {
-        let url = diagnostic.path.hasPrefix("/") ? URL(fileURLWithPath: diagnostic.path) : project?.root.appendingPathComponent(diagnostic.path)
-        if let url { openLocation(url, line: diagnostic.line, column: diagnostic.column) }
+        guard let root = diagnosticsRoot ?? activeBuildRoot, let url = diagnostic.sourceURL(in: root) else {
+            appendLog("This diagnostic does not point to an available file in the build target.")
+            return
+        }
+        openLocation(url, line: diagnostic.line, column: diagnostic.column)
     }
     private func openLocation(_ url: URL, line: Int, column: Int = 1) {
         guard let root = project?.root.resolvingSymlinksInPath(), url.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") else {
             appendLog("This diagnostic refers to a file outside the editable project."); return
         }
         if let entry = navigatorEntries.first(where: { $0.url.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) {
-            openFile(entry)
+            let pane: EditorPane = splitEditor && entry.id == secondDocumentID ? .secondary
+                : (entry.id == activeDocumentID ? .primary : focusedEditorPane)
+            openFile(entry, in: pane)
         } else { openGeneratedFile(url) }
         editorCommand = IDEEditorCommand(action: .jump(line, column))
     }
@@ -938,14 +1355,18 @@ private struct MobileIDEView: View {
 
     private func refreshFilesAfterMutation() {
         guard let project else { return }
-        navigatorEntries = IDEWorkspaceScanner.scan(root: project.root, maxDepth: 15)
+        updateNavigator(in: project.root)
         documents = documents.compactMap { document in
             guard let values = try? document.url.resourceValues(forKeys: [.fileSizeKey]), (values.fileSize ?? 0) <= 2_000_000,
                   let text = try? String(contentsOf: document.url, encoding: .utf8) else { return nil }
             return IDEDocument(url: document.url, text: text)
         }
-        if !documents.contains(where: { $0.id == activeDocumentID }) { activeDocumentID = documents.first?.id }
-        if !documents.contains(where: { $0.id == secondDocumentID }) { secondDocumentID = documents.first?.id }
+        if document(for: secondDocumentID) == nil { secondDocumentID = nil }
+        if document(for: activeDocumentID) == nil {
+            activeDocumentID = documents.first(where: { $0.id != secondDocumentID })?.id
+        }
+        if focusedDocumentID == nil, activeDocumentID != nil { focusEditor(.primary) }
+
         diagnostics = []
         refreshCompletionSymbols()
         checkBuildRoutes(for: project.root)
@@ -953,21 +1374,8 @@ private struct MobileIDEView: View {
     private func refreshCompletionSymbols() {
         guard let root = project?.root else { completionSymbols = []; return }
         Task {
-            let symbols = await Task.detached { () -> [String] in
-                guard let regex = try? NSRegularExpression(pattern: #"\b[A-Za-z_][A-Za-z0-9_]{2,}\b"#) else { return [] }
-                var names: Set<String> = [], bytes = 0
-                for entry in IDEWorkspaceScanner.scan(root: root, maxDepth: 15) where !entry.isDirectory {
-                    guard let size = try? entry.url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                          size <= 200_000, bytes + size <= 1_000_000,
-                          let text = try? String(contentsOf: entry.url, encoding: .utf8) else { continue }
-                    bytes += size
-                    let source = text as NSString
-                    for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
-                        names.insert(source.substring(with: match.range))
-                        if names.count >= 4000 { return names.sorted() }
-                    }
-                }
-                return names.sorted()
+            let symbols = await Task.detached(priority: .utility) {
+                MobileSourceIndex.scan(root: root, drafts: [:]).completionNames
             }.value
             if project?.root == root { completionSymbols = symbols }
         }
@@ -991,28 +1399,72 @@ private struct MobileIDEView: View {
         appendLog("Assistant edit undone.")
     }
 
-    private var activeDocument: IDEDocument? {
-        guard let activeDocumentID else { return nil }
-        return documents.first(where: { $0.id == activeDocumentID })
+    private var focusedDocumentID: URL? {
+        splitEditor && focusedEditorPane == .secondary ? secondDocumentID : activeDocumentID
     }
 
-    private var activeTextBinding: Binding<String> {
-        Binding(
-            get: { activeDocument?.text ?? "" },
-            set: { newValue in
-                guard let activeDocumentID,
-                      let index = documents.firstIndex(where: { $0.id == activeDocumentID }) else { return }
-                documents[index].text = newValue
-                documents[index].isDirty = true
+    private var activeDocument: IDEDocument? { document(for: focusedDocumentID) }
+
+    private func focusEditor(_ pane: EditorPane) {
+        if focusedEditorPane != pane { editorCommand = nil }
+        focusedEditorPane = pane
+    }
+
+    private func assignDocument(_ id: URL, to pane: EditorPane) {
+        editorCommand = nil
+        if pane == .secondary {
+            if activeDocumentID == id { activeDocumentID = secondDocumentID }
+            secondDocumentID = id
+        } else {
+            if secondDocumentID == id { secondDocumentID = activeDocumentID }
+            activeDocumentID = id
+        }
+        focusEditor(pane)
+        recentFileIDs.removeAll { $0 == id }
+        recentFileIDs.insert(id, at: 0)
+        if recentFileIDs.count > 24 { recentFileIDs.removeLast(recentFileIDs.count - 24) }
+    }
+
+    private func showQuickOpen(in pane: EditorPane) {
+        guard project != nil else { return }
+        afterOverlay(.quickOpen(pane))
+    }
+
+    private func toggleSplitEditor() {
+        if splitEditor {
+            activeDocumentID = focusedDocumentID ?? activeDocumentID ?? secondDocumentID
+            secondDocumentID = nil
+            focusEditor(.primary)
+            splitEditor = false
+        } else {
+            splitEditor = true
+            if let other = documents.first(where: { $0.id != activeDocumentID })?.id {
+                assignDocument(other, to: .secondary)
+            } else {
+                showQuickOpen(in: .secondary)
             }
-        )
+        }
+    }
+
+    private func updateNavigator(in root: URL) {
+        navigatorEntries = IDEWorkspaceScanner.scan(root: root, maxDepth: 15)
+        quickOpenIndex = navigatorEntries.compactMap { entry in
+            entry.isDirectory ? nil : MobileQuickOpen.Entry(id: entry.id, name: entry.name, path: entry.relativePath)
+        }
     }
 
     private var filteredNavigatorEntries: [IDEFileEntry] {
-        guard !navigatorSearch.isEmpty else { return navigatorEntries }
-        return navigatorEntries.filter {
-            $0.name.localizedCaseInsensitiveContains(navigatorSearch) ||
-            $0.relativePath.localizedCaseInsensitiveContains(navigatorSearch)
+        if !navigatorSearch.isEmpty {
+            return navigatorEntries.filter {
+                $0.name.localizedCaseInsensitiveContains(navigatorSearch) ||
+                $0.relativePath.localizedCaseInsensitiveContains(navigatorSearch)
+            }
+        }
+        var hiddenBranchDepth: Int?
+        return navigatorEntries.filter { entry in
+            if let depth = hiddenBranchDepth, entry.depth > depth { return false }
+            hiddenBranchDepth = entry.isDirectory && collapsedFolders.contains(entry.id) ? entry.depth : nil
+            return true
         }
     }
 
@@ -1030,21 +1482,10 @@ private struct MobileIDEView: View {
         compilerEngine?.supportsMachOLLD == true
     }
 
-    private var consoleText: String {
-        switch selectedConsoleTab {
-        case .build:
-            return logLines.joined(separator: "\n")
-        case .console:
-            return "XTool runtime console\n\n" + logLines.suffix(30).joined(separator: "\n")
-        case .issues:
-            return diagnostics.map(\.message).joined(separator: "\n")
-        }
-    }
-
-    private func openFile(_ entry: IDEFileEntry) {
+    private func openFile(_ entry: IDEFileEntry, in pane: EditorPane = .primary) {
         editorCommand = nil
         if documents.contains(where: { $0.id == entry.url }) {
-            activeDocumentID = entry.url
+            assignDocument(entry.id, to: pane)
             return
         }
 
@@ -1053,7 +1494,7 @@ private struct MobileIDEView: View {
             guard (values.fileSize ?? 0) <= 2_000_000 else { throw MobileProjectBuildError.invalid("Editor files are limited to 2 MB") }
             let text = try String(contentsOf: entry.url, encoding: .utf8)
             documents.append(IDEDocument(url: entry.url, text: text))
-            activeDocumentID = entry.url
+            assignDocument(entry.id, to: pane)
             appendLog("editor: opened \(entry.relativePath)")
         } catch {
             appendLog("editor: could not open \(entry.relativePath): \(error)")
@@ -1068,18 +1509,18 @@ private struct MobileIDEView: View {
                 documents[existingIndex].text = text
                 documents[existingIndex].isDirty = false
             }
-            activeDocumentID = url
+            assignDocument(url, to: .primary)
             return
         }
         if let text = try? String(contentsOf: url, encoding: .utf8) {
             documents.append(IDEDocument(url: url, text: text))
-            activeDocumentID = url
+            assignDocument(url, to: .primary)
         }
     }
 
     private func saveActiveDocument() {
-        guard let activeDocumentID,
-              let index = documents.firstIndex(where: { $0.id == activeDocumentID }) else { return }
+        guard let id = focusedDocumentID,
+              let index = documents.firstIndex(where: { $0.id == id }) else { return }
         do {
             try saveDocument(at: index)
             appendLog("editor: saved \(documents[index].title)")
@@ -1099,18 +1540,19 @@ private struct MobileIDEView: View {
             } catch { appendLog("Could not save before closing: \(error)"); return }
         }
         documents.remove(at: index)
-        if secondDocumentID == id { secondDocumentID = documents.first?.id }
+        if secondDocumentID == id {
+            secondDocumentID = nil
+            if focusedEditorPane == .secondary { focusEditor(.primary) }
+        }
         if activeDocumentID == id {
-            activeDocumentID = documents.indices.contains(index)
-                ? documents[index].id
-                : documents.last?.id
+            activeDocumentID = documents.first(where: { $0.id != secondDocumentID })?.id
+            if activeDocumentID == nil, secondDocumentID != nil { focusEditor(.secondary) }
         }
     }
 
     private func runCurrentBuild() {
         guard !githubClient.busy else { appendLog("Wait for the GitHub action to finish before building."); return }
         consoleVisible = true
-        selectedConsoleTab = .build
         if project != nil {
             buildProjectIPA()
         } else if nativePipelineReady {
@@ -1136,8 +1578,15 @@ private struct MobileIDEView: View {
     }
 
     private func selectBuildRoute(_ entry: MobileBuildCheck.Entry) {
-        if selectedBuildRoot != entry.root { latestIPA = nil }
+        if selectedBuildRoot != entry.root {
+            invalidateLatestBuild()
+            diagnostics = []
+            diagnosticsRoot = nil
+            buildEvents = []
+        }
         selectedBuildRoot = entry.root
+        if let project { IDEWorkspacePersistence.recordTarget(entry.root, in: project.root) }
+        refreshProjectSDK()
         let notices = entry.hostConfigs.joined(separator: " ")
         let suffix = notices.isEmpty ? "" : " " + notices
         buildCheck = entry.summary + suffix
@@ -1170,13 +1619,14 @@ private struct MobileIDEView: View {
             selectBuildRoute(initial)
         } else {
             selectedBuildRoot = nil
-            latestIPA = nil
+            invalidateLatestBuild()
+            refreshProjectSDK()
             buildCheck = "No build target found."
         }
         return initial
     }
 
-    private func buildProjectIPA() {
+    private func buildProjectIPA(cacheMode: MobileBuildCacheMode = .reuse) {
         guard !isBuilding, !scanningBuildRoutes, !githubClient.busy, let root = project?.root,
               let toolchain, let engine = compilerEngine else { return }
         do {
@@ -1187,11 +1637,12 @@ private struct MobileIDEView: View {
                 appropriateFor: nil, create: true).appendingPathComponent("Builds")
             let progress = MobileBuildProgress()
             projectBuildProgress = progress
-            latestIPA = nil
+            buildEvents = []
+            diagnosticsRoot = nil
             diagnostics = []; buildPhase = "Checking build target"; completedSteps = 0; totalSteps = 1
             isBuildingProject = true
             consoleVisible = true
-            selectedConsoleTab = .build
+            overlayPane = nil
             Task {
                 defer {
                     isBuildingProject = false
@@ -1204,22 +1655,28 @@ private struct MobileIDEView: View {
                     return
                 }
                 let project = MobileProject(root: route.root)
-                buildPhase = "Preparing build"
+                diagnosticsRoot = route.root
+                buildPhase = cacheMode == .fresh ? "Fresh build" : "Preparing build"
                 appendLog("Building \(project.name)…")
                 // The detached builder validates the manifest and build inputs.
                 let worker = Task.detached(priority: .userInitiated) {
                     defer { progress.finish() }
                     return try MobileProjectBuilder.build(project: project, toolchain: toolchain,
-                        engine: engine, outputDirectory: output,
+                        engine: engine, outputDirectory: output, cacheMode: cacheMode,
+                        event: { progress.record($0) },
                         log: { progress.append($0) }, isCancelled: { progress.isCancelled })
                 }
                 while !progress.isFinished {
                     for line in progress.drain() { appendLog(line) }
+                    let events = progress.events
+                    if events.count != buildEvents.count { buildEvents = events }
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
                 for line in progress.drain() { appendLog(line) }
+                buildEvents = progress.events
                 do {
                     let result = try await worker.value
+                    latestArtifact = result
                     latestIPA = result.ipaURL
                     appendLog("Ready to export: \(result.ipaURL.lastPathComponent)")
                 } catch is CancellationError {
@@ -1249,7 +1706,6 @@ private struct MobileIDEView: View {
                 if automaticallyPresent, let recovered, recovered.wasInterrupted {
                     appendLog(recovered.summary + " Open Previous Build Log to view or share the saved output.")
                     consoleVisible = true
-                    selectedConsoleTab = .build
                     showingPreviousBuildLog = true
                 }
             } catch {
@@ -1307,6 +1763,7 @@ private struct MobileIDEView: View {
             toolchain = existing
             toolchainScopeURL = nil
             toolchainSource = "Bundled archive"
+            refreshProjectSDK()
             appendLog("bundled runtime cache: valid")
             appendLog("SDK: \(sdkDisplayName(existing))")
             return
@@ -1333,6 +1790,7 @@ private struct MobileIDEView: View {
                 toolchain = selected
                 toolchainScopeURL = nil
                 toolchainSource = "Bundled archive"
+                refreshProjectSDK()
                 isPreparingBundledRuntime = false
                 appendLog("bundled runtime: extracted + valid")
                 appendLog("SDK: \(sdkDisplayName(selected))")
@@ -1341,6 +1799,159 @@ private struct MobileIDEView: View {
                 appendLog("bundled runtime extraction failed: \(String(describing: error))")
             }
         }
+    }
+
+    private func openWorkspaceLauncher() {
+        showWorkspaceLauncher(.open)
+    }
+
+    private func showWorkspaceLauncher(_ tab: IDEWorkspaceLauncherView.Tab) {
+        guard !isBuilding, !assistantClient.busy, !githubClient.busy else { return }
+        launcherTab = tab
+        showingWorkspaceLauncher = true
+    }
+
+    private func restoreWorkspaceIfNeeded() {
+        guard !attemptedWorkspaceRestore else { return }
+        attemptedWorkspaceRestore = true
+        guard project == nil, !lastOwnedWorkspace.isEmpty,
+              !lastOwnedWorkspace.contains("/"), !lastOwnedWorkspace.contains("\\"),
+              lastOwnedWorkspace != ".", lastOwnedWorkspace != ".." else { return }
+        let projects = IDEWorkspacePersistence.projects.resolvingSymlinksInPath().standardizedFileURL
+        let restored = projects.appendingPathComponent(lastOwnedWorkspace, isDirectory: true)
+        guard restored.resolvingSymlinksInPath().deletingLastPathComponent().path == projects.path,
+              (try? MobileProject(root: restored).validate()) != nil else {
+            lastOwnedWorkspace = ""
+            return
+        }
+        importProject(.success([restored]))
+    }
+
+    private func rememberWorkspace(_ root: URL) {
+        IDEWorkspacePersistence.recordOpen(root)
+        let projects = IDEWorkspacePersistence.projects.resolvingSymlinksInPath().standardizedFileURL
+        let folder = root.resolvingSymlinksInPath().standardizedFileURL
+        // Opening an external Files folder directly does not acquire permanent
+        // access. Only XTool-owned copies are reopened automatically.
+        lastOwnedWorkspace = folder.deletingLastPathComponent().path == projects.path ? folder.lastPathComponent : ""
+    }
+
+    private func showSymbols(_ query: String = "", origin: URL? = nil, line: Int? = nil, column: Int? = nil) {
+        guard project != nil else { return }
+        initialSymbol = query
+        symbolOrigin = origin
+        symbolLine = line
+        symbolColumn = column
+        showingSymbols = true
+    }
+
+    private func openProjectSettings() {
+        guard activeBuildRoot != nil, !isBuilding else { return }
+        do {
+            try saveAllDocuments()
+            afterOverlay(.settings)
+        } catch {
+            folderImportError = "Save your open files before changing project settings: \(error)"
+        }
+    }
+
+    private func invalidateLatestBuild() {
+        latestIPA = nil
+        latestArtifact = nil
+    }
+
+    private func refreshProjectSDK() {
+        projectSDK = activeBuildRoot.flatMap { try? MobileProjectSDKSelection.current(in: $0) }
+        installedSDKChoices = (try? toolchain?.installedSDKs()) ?? []
+        sdkSelectionError = nil
+        if let name = projectSDK?.sdkName, !installedSDKChoices.contains(where: { $0.name == name && $0.blocker == nil }) {
+            sdkSelectionError = "The SDK pinned to this target is not currently compatible. Choose another SDK or use the default."
+        }
+        doctorRequest = UUID()
+        checkingDoctor = false
+        doctorReport = nil
+    }
+
+    private func setProjectSDK(_ name: String?, in root: URL) {
+        guard !isBuilding, let toolchain else { return }
+        do {
+            try MobileProjectSDKSelection.pin(name, in: root, using: toolchain)
+            invalidateLatestBuild()
+            refreshProjectSDK()
+            if let project, let name { IDEWorkspacePersistence.recordSDK(name, in: project.root) }
+            appendLog(name.map { "Target SDK set to \($0)." } ?? "Target now uses the default SDK.")
+        } catch { sdkSelectionError = String(describing: error) }
+    }
+
+    private func rollBackProjectSDK(in root: URL) {
+        guard !isBuilding, let toolchain else { return }
+        do {
+            try MobileProjectSDKSelection.rollback(in: root, using: toolchain)
+            invalidateLatestBuild()
+            refreshProjectSDK()
+            appendLog("Restored the previous SDK for this target.")
+        } catch { sdkSelectionError = String(describing: error) }
+    }
+
+    private func checkDoctor() {
+        guard let route = selectedRoute else { return }
+        let request = UUID()
+        doctorRequest = request
+        checkingDoctor = true
+        let currentToolchain = toolchain
+        let engine = compilerEngine
+        Task {
+            let report = await Task.detached(priority: .utility) {
+                MobileBuildDoctor.check(entry: route, toolchain: currentToolchain, engine: engine)
+            }.value
+            guard doctorRequest == request else { return }
+            doctorReport = report
+            checkingDoctor = false
+        }
+    }
+
+    private func importHostResult(_ result: Result<[URL], Error>) {
+        guard !isVerifyingHostArtifact else { return }
+        do {
+            guard let url = try result.get().first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            isVerifyingHostArtifact = true
+            Task {
+                defer { isVerifyingHostArtifact = false }
+                do {
+                    let verified = try await Task.detached(priority: .utility) {
+                        let bundle = try MobileHostArtifactBundle.load(from: url)
+                        try bundle.verifyFiles()
+                        return bundle
+                    }.value
+                    releaseHostArtifact()
+                    hostArtifactScopeURL = scoped ? url : nil
+                    hostArtifact = verified
+                    showingHostArtifact = true
+                    appendLog("Host build result verified against its manifest. No files were executed or installed.")
+                } catch {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                    folderImportError = "Couldn’t verify this host build result: \(error)"
+                }
+            }
+        } catch { folderImportError = String(describing: error) }
+    }
+
+    private func releaseHostArtifact() {
+        releaseSecurityScope(for: hostArtifactScopeURL)
+        hostArtifactScopeURL = nil
+        hostArtifact = nil
+    }
+
+    private func presentFolderImporter(_ destination: FolderImportDestination) {
+        guard !isBuilding, !showingFolderImporter else { return }
+        if case .project = destination, assistantClient.busy {
+            appendLog("Wait for the assistant response before changing projects.")
+            return
+        }
+        folderImportError = nil
+        folderImportDestination = destination
+        showingFolderImporter = true
     }
 
     private func importProject(_ result: Result<[URL], Error>) {
@@ -1358,8 +1969,15 @@ private struct MobileIDEView: View {
             project = selected
             assistantClient.load(root: url)
             projectScopeURL = scoped ? url : nil
-            latestIPA = nil
-            navigatorEntries = IDEWorkspaceScanner.scan(root: url, maxDepth: 15)
+            invalidateLatestBuild()
+            buildEvents = []
+            diagnosticsRoot = nil
+            rememberWorkspace(url)
+            updateNavigator(in: url)
+            collapsedFolders.removeAll()
+            recentFileIDs.removeAll()
+            focusEditor(.primary)
+            navigatorSearch = ""
             documents.removeAll()
             activeDocumentID = nil
             secondDocumentID = nil
@@ -1368,11 +1986,13 @@ private struct MobileIDEView: View {
             refreshCompletionSymbols()
             appendLog("project: \(selected.name)")
             buildRoutes = []
-            selectedBuildRoot = nil
+            selectedBuildRoot = IDEWorkspacePersistence.preferredTarget(in: url)
+            refreshProjectSDK()
             checkBuildRoutes(for: url)
             appendLog("navigator: \(navigatorEntries.filter { !$0.isDirectory }.count) editable files")
         } catch {
             appendLog("project import failed: \(String(describing: error))")
+            folderImportError = "The project could not be opened: \(String(describing: error))"
         }
     }
 
@@ -1395,11 +2015,13 @@ private struct MobileIDEView: View {
             toolchainScopeURL = scoped ? url : nil
             toolchainSource = "Files"
             helloPlan = nil
-            latestIPA = nil
+            invalidateLatestBuild()
+            refreshProjectSDK()
             appendLog("external Darwin SDK tree: valid")
             appendLog("SDK: \(sdk.lastPathComponent)")
         } catch {
             appendLog("Darwin SDK import failed: \(String(describing: error))")
+            folderImportError = "The SDK could not be opened: \(String(describing: error))"
         }
     }
 
@@ -1705,12 +2327,4 @@ private enum InspectorTab: String, CaseIterable, Identifiable {
         case .build: return "hammer"
         }
     }
-}
-
-private enum ConsoleTab: String, CaseIterable, Identifiable {
-    case build = "Build"
-    case console = "Console"
-    case issues = "Issues"
-
-    var id: String { rawValue }
 }

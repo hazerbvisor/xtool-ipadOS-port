@@ -85,7 +85,8 @@ public extension PreparedToolchain {
     /// artifact bundle metadata is present. Older imported runtimes fall back
     /// to xtool's canonical Darwin layout.
     func mobileSwiftSDKConfiguration(
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        repairShims: Bool = true
     ) throws -> MobileSwiftSDKConfiguration {
         try validate(fileManager: fileManager)
 
@@ -105,7 +106,7 @@ public extension PreparedToolchain {
            let definition = try? JSONDecoder().decode(SwiftSDKDefinition.self, from: data),
            let triple = definition.targetTriples["arm64-apple-ios"]
                 ?? definition.targetTriples.first(where: { $0.key.hasPrefix("arm64-apple-ios") })?.value {
-            if !isXToolBundledRuntimeRoot, let value = triple.sdkRootPath {
+            if !honorsInstalledSDKSelection, let value = triple.sdkRootPath {
                 sdk = resolvedSwiftSDKPath(value)
             }
             // Copied Swift SDK metadata may refer to the original SDK. In the
@@ -113,7 +114,7 @@ public extension PreparedToolchain {
             // search paths that were relative to an SDK in the managed tree.
             func selectedPath(_ value: String) -> URL {
                 let url = resolvedSwiftSDKPath(value)
-                guard isXToolBundledRuntimeRoot else { return url }
+                guard honorsInstalledSDKSelection else { return url }
                 let directory = iPhoneOSPlatform.appendingPathComponent("Developer/SDKs").standardizedFileURL.path + "/"
                 guard url.standardizedFileURL.path.hasPrefix(directory) else { return url }
                 let suffix = url.standardizedFileURL.path.dropFirst(directory.count)
@@ -154,7 +155,7 @@ public extension PreparedToolchain {
             )
         }
 
-        try Self.repairSwiftShimHeaders(sdk: sdk, resources: resources, fileManager: fileManager)
+        if repairShims { try Self.repairSwiftShimHeaders(sdk: sdk, resources: resources, fileManager: fileManager) }
 
         // -resource-dir alone does not reliably discover SwiftShims when
         // rebuilding an SDK interface. Match the host preparation search path.

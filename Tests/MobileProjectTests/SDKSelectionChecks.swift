@@ -73,6 +73,20 @@ enum SDKSelectionChecks {
         try tc.activateInstalledSDK(named: "iPhoneOS26.5.sdk")
         try require(tc.preferrediPhoneOSSDKName() == "iPhoneOS26.5.sdk", "rollback to the earlier SDK")
         try require(fm.fileExists(atPath: selected.path), "rolling back does not delete the newer SDK")
+        let project = base.appendingPathComponent("Pin-Test-Project")
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        try MobileProjectSDKSelection.pin("iPhoneOS27.2.sdk", in: project, using: tc)
+        let pinned = try MobileProjectSDKSelection.applying(to: tc, in: project)
+        let pinnedConfiguration = try pinned.mobileSwiftSDKConfiguration()
+        try require(pinnedConfiguration.sdkURL.lastPathComponent == "iPhoneOS27.2.sdk",
+                    "project pin changes the effective SDK, including metadata override")
+        try require(tc.preferrediPhoneOSSDKName() == "iPhoneOS26.5.sdk", "project pin leaves the global preference alone")
+        try MobileProjectSDKSelection.rollback(in: project, using: tc)
+        let rollback = try MobileProjectSDKSelection.current(in: project)
+        try require(rollback.sdkName == nil && rollback.canRollback, "rollback restores project default without discarding its alternate")
+        try MobileProjectSDKSelection.rollback(in: project, using: tc)
+        let switched = try MobileProjectSDKSelection.current(in: project)
+        try require(switched.sdkName == "iPhoneOS27.2.sdk", "second rollback switches to the retained compatible pin")
         try checkSDKInstallationAndRuntimeRepair(in: base.appendingPathComponent("installation"))
     }
 

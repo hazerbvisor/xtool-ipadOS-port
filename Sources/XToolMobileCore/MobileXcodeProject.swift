@@ -4,6 +4,18 @@ enum MobileXcodeProject {
     private typealias Record = [String: Any]
     private static let rawResources: Set<String> = ["txt", "md", "json", "plist", "xml", "csv", "png", "jpg", "jpeg", "pdf", "svg", "ttf", "otf", "wav", "mp3", "m4a"]
     private static let appleFrameworks = ["Foundation", "UIKit", "SwiftUI"]
+    static let preparedCatalog = "XToolPrepared/Assets.car"
+    private static let preparedAssetInfo = "XToolPrepared/AssetInfo.plist"
+
+    enum CompatibilityIssue: Error, CustomStringConvertible {
+        case needsHost(String)
+        case needsPreparation(String)
+        var description: String {
+            switch self {
+            case .needsHost(let message), .needsPreparation(let message): return message
+            }
+        }
+    }
 
     static func candidates(in root: URL) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
@@ -41,20 +53,39 @@ enum MobileXcodeProject {
               (pbxRoot["projectRoot"] as? String ?? "").isEmpty else {
             throw invalid("Only projects whose source root is the selected folder are supported.")
         }
-        guard (pbxRoot["packageReferences"] as? [String] ?? []).isEmpty else {
-            throw invalid("Swift package dependencies need host preparation.")
-        }
-        guard let ids = pbxRoot["targets"] as? [String], ids.count == 1, let id = ids.first else {
-            throw invalid("This importer supports exactly one iOS application target.")
-        }
-        let target = try at(id)
-        guard target["isa"] as? String == "PBXNativeTarget",
-              target["productType"] as? String == "com.apple.product-type.application",
+        let targets = try (pbxRoot["targets"] as? [String] ?? []).map(at)
+        let applicationType = "com.apple.product-type.application"
+        let testTypes: Set<String> = ["com.apple.product-type.bundle.unit-test", "com.apple.product-type.bundle.ui-testing"]
+        let apps = targets.filter { ($0["productType"] as? String) == applicationType }
+        guard apps.count == 1, let target = apps.first, target["isa"] as? String == "PBXNativeTarget",
               let targetName = target["name"] as? String else {
-            throw invalid("The sole target is not an iOS application.")
+            throw CompatibilityIssue.needsHost(
+                "Use Xcode for multiple app products, or supply an explicit xtool-mobile.json for the app you want."
+            )
         }
-        for key in ["dependencies", "buildRules", "packageProductDependencies"] {
-            guard (target[key] as? [String] ?? []).isEmpty else { throw invalid("Xcode target uses unsupported \(key).") }
+        let otherProducts = targets.compactMap { row -> String? in
+            let type = row["productType"] as? String ?? "(unknown product)"
+            if type == applicationType || testTypes.contains(type) { return nil }
+            return row["name"] as? String ?? type
+        }
+        guard otherProducts.isEmpty, (target["dependencies"] as? [String] ?? []).isEmpty else {
+            let names = otherProducts.isEmpty ? "target dependencies" : otherProducts.joined(separator: ", ")
+            throw CompatibilityIssue.needsHost(
+                "This Xcode app uses \(names). Build the multi-product graph on a Mac, or describe its supported targets in xtool-mobile.json."
+            )
+        }
+        let products = try (target["packageProductDependencies"] as? [String] ?? []).map(at)
+        if !products.isEmpty {
+            let names = products.compactMap { $0["productName"] as? String }.joined(separator: ", ")
+            let references = try (pbxRoot["packageReferences"] as? [String] ?? []).map(at)
+            let hasLocal = references.contains { $0["isa"] as? String == "XCLocalSwiftPackageReference" }
+            let title = hasLocal ? "Local Swift package" : "Swift package"
+            throw CompatibilityIssue.needsHost(
+                "\(title) products\(names.isEmpty ? "" : ": \(names)"). Prepare the dependency sources on a host into xtool-mobile.json; XTool does not run Package.swift on iPad."
+            )
+        }
+        if !(target["buildRules"] as? [String] ?? []).isEmpty {
+            throw CompatibilityIssue.needsHost("Custom Xcode build rules need a Mac. Use prepared outputs and an explicit mobile manifest.")
         }
         try MobileAppManifest.validateName(targetName)
         let s = try settings(project: pbxRoot, target: target, objects: objects)
@@ -123,9 +154,26 @@ enum MobileXcodeProject {
         var sources = Set<String>()
         var resources: [String: String] = [:]
         var frameworks = Set(appleFrameworks)
+        var usesPreparedCatalog = false
+        func addCatalog(_ path: String) throws {
+            if usesPreparedCatalog { return }
+            guard let url = try? MobileProjectPaths.input(preparedCatalog, root: root),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, (values.fileSize ?? 0) > 0 else {
+                throw CompatibilityIssue.needsPreparation(
+                    "Compile \(path) with Xcode, then place the app’s combined Assets.car at \(preparedCatalog) and check again."
+                )
+            }
+            guard resources["assets.car"] == nil || resources["assets.car"] == preparedCatalog else {
+                throw invalid("The project has conflicting Assets.car resources.")
+            }
+            usesPreparedCatalog = true
+            resources["assets.car"] = preparedCatalog
+        }
         func addFile(_ path: String, isSource: Bool) throws {
             let url = try MobileProjectPaths.input(path, root: root)
             let ext = url.pathExtension.lowercased()
+            if !isSource, ext == "xcassets" { try addCatalog(path); return }
             guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
                 throw invalid("Xcode folder or compiled resource \(path) needs host preparation.")
             }
@@ -145,7 +193,7 @@ enum MobileXcodeProject {
             let phase = try at(phaseID)
             let type = phase["isa"] as? String ?? "(unknown)"
             guard ["PBXSourcesBuildPhase", "PBXResourcesBuildPhase", "PBXFrameworksBuildPhase"].contains(type) else {
-                throw invalid("Unsupported \(type). XTool will not execute Xcode build scripts.")
+                throw CompatibilityIssue.needsHost("Unsupported \(type). Use an Xcode host; XTool never runs those phases on iPad.")
             }
             for member in (phase["files"] as? [String] ?? []) {
                 let file = try at(member)
@@ -193,6 +241,11 @@ enum MobileXcodeProject {
                 let info = try file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 guard info.isSymbolicLink != true, file.path.hasPrefix(base) else { throw invalid("Synchronized folders must stay inside the project and cannot contain symlinks.") }
                 if info.isDirectory == true {
+                    if file.pathExtension.lowercased() == "xcassets" {
+                        try addCatalog(String(file.path.dropFirst(base.count)))
+                        walker.skipDescendants()
+                        continue
+                    }
                     guard !excludedDirectoryTypes.contains(file.pathExtension.lowercased()) else {
                         throw invalid("\(file.lastPathComponent) needs Xcode resource preparation on a host.")
                     }
@@ -220,6 +273,8 @@ enum MobileXcodeProject {
                 resources[key].map { .init(path: $0, destination: URL(fileURLWithPath: $0).lastPathComponent) }
             },
             frameworks: frameworks.sorted(),
+            infoPlist: usesPreparedCatalog && FileManager.default.fileExists(atPath:
+                root.appendingPathComponent(preparedAssetInfo).path) ? preparedAssetInfo : nil,
             xcodeInfoPlist: try infoPlistSettings(s),
             shortVersion: try literalVersion(s["MARKETING_VERSION"], name: "MARKETING_VERSION"),
             buildVersion: try literalVersion(s["CURRENT_PROJECT_VERSION"], name: "CURRENT_PROJECT_VERSION"))

@@ -5,6 +5,7 @@ private struct IDESavedProject: Identifiable, Hashable {
     let root: URL
     let modified: Date
     let checkout: IDEGitHubClient.Checkout?
+    let preferences: MobileWorkspacePreferences.Entry?
 
     var id: String { root.standardizedFileURL.path }
     var name: String { root.lastPathComponent }
@@ -32,11 +33,9 @@ struct IDEProjectManagerView: View {
     @XToolState private var renameText = ""
     @XToolState private var showingDeleteConfirmation = false
     @XToolState private var showingRenamePrompt = false
-    @AppStorage("xtoolProjectLastOpened") private var lastOpenedStorage = "{}"
 
     private var projectsRoot: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Projects", isDirectory: true)
+        IDEWorkspacePersistence.projects
     }
 
     private var filteredProjects: [IDESavedProject] {
@@ -69,9 +68,9 @@ struct IDEProjectManagerView: View {
                     .buttonStyle(.borderless)
                 }
             } header: {
-                Text("Saved projects")
+                Text("Recents & Saved Projects")
             } footer: {
-                Text("GitHub imports and projects created in XTool stay in Documents/Projects until you delete them.")
+                Text("Imported copies stay in XTool. Your last target and SDK are saved with each workspace.")
             }
 
             if filteredProjects.isEmpty {
@@ -204,7 +203,7 @@ struct IDEProjectManagerView: View {
                 Button(current ? "Reload" : "Open") { open(item) }
                     .buttonStyle(.borderedProminent)
                 if item.hasMobileManifest {
-                    Label("Buildable", systemImage: "hammer.fill")
+                    Label("XTool manifest", systemImage: "hammer")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -231,7 +230,7 @@ struct IDEProjectManagerView: View {
     private func open(_ item: IDESavedProject) {
         do {
             try MobileProject(root: item.root).validate()
-            markOpened(item.root)
+            IDEWorkspacePersistence.recordOpen(item.root)
             message = "Opening \(item.name)…"
             onOpen(item.root)
         } catch {
@@ -278,7 +277,7 @@ struct IDEProjectManagerView: View {
                 throw MobileProjectBuildError.invalid("A project named \(name) already exists")
             }
             try FileManager.default.moveItem(at: item.root, to: destination)
-            migrateLastOpened(from: item.root, to: destination)
+            IDEWorkspacePersistence.preferences.rename(item.root, to: destination)
             message = "Renamed to \(name)."
             refresh()
         } catch {
@@ -302,7 +301,7 @@ struct IDEProjectManagerView: View {
                 throw MobileProjectBuildError.invalid("Refusing to delete a folder outside Documents/Projects")
             }
             try FileManager.default.removeItem(at: item.root)
-            removeLastOpened(item.root)
+            IDEWorkspacePersistence.preferences.forget(item.root)
             message = "Deleted \(item.name)."
             refresh()
         } catch {
@@ -313,11 +312,6 @@ struct IDEProjectManagerView: View {
     private func refresh() {
         let fm = FileManager.default
         try? fm.createDirectory(at: projectsRoot, withIntermediateDirectories: true)
-
-        if let currentRoot,
-           currentRoot.standardizedFileURL.path.hasPrefix(projectsRoot.standardizedFileURL.path + "/") {
-            markOpened(currentRoot)
-        }
 
         let urls = (try? fm.contentsOfDirectory(
             at: projectsRoot,
@@ -333,11 +327,17 @@ struct IDEProjectManagerView: View {
             return IDESavedProject(
                 root: url,
                 modified: values?.contentModificationDate ?? .distantPast,
-                checkout: IDEGitHubClient.checkout(in: url)
+                checkout: IDEGitHubClient.checkout(in: url),
+                preferences: IDEWorkspacePersistence.preferences.entry(for: url)
             )
         }
         .sorted { lhs, rhs in
-            (lastOpened(lhs) ?? lhs.modified) > (lastOpened(rhs) ?? rhs.modified)
+            switch (lastOpened(lhs), lastOpened(rhs)) {
+            case (let l?, let r?) where l != r: return l > r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.modified > rhs.modified
+            }
         }
     }
 
@@ -350,42 +350,5 @@ struct IDEProjectManagerView: View {
             && !value.contains(":")
     }
 
-    private func openedMap() -> [String: Double] {
-        guard let data = lastOpenedStorage.data(using: .utf8),
-              let object = try? JSONDecoder().decode([String: Double].self, from: data) else {
-            return [:]
-        }
-        return object
-    }
-
-    private func saveOpenedMap(_ map: [String: Double]) {
-        if let data = try? JSONEncoder().encode(map) {
-            lastOpenedStorage = String(decoding: data, as: UTF8.self)
-        }
-    }
-
-    private func lastOpened(_ item: IDESavedProject) -> Date? {
-        openedMap()[item.root.standardizedFileURL.path]
-            .map(Date.init(timeIntervalSince1970:))
-    }
-
-    private func markOpened(_ url: URL) {
-        var map = openedMap()
-        map[url.standardizedFileURL.path] = Date().timeIntervalSince1970
-        saveOpenedMap(map)
-    }
-
-    private func migrateLastOpened(from oldURL: URL, to newURL: URL) {
-        var map = openedMap()
-        if let value = map.removeValue(forKey: oldURL.standardizedFileURL.path) {
-            map[newURL.standardizedFileURL.path] = value
-        }
-        saveOpenedMap(map)
-    }
-
-    private func removeLastOpened(_ url: URL) {
-        var map = openedMap()
-        map.removeValue(forKey: url.standardizedFileURL.path)
-        saveOpenedMap(map)
-    }
+    private func lastOpened(_ item: IDESavedProject) -> Date? { item.preferences?.lastOpened }
 }

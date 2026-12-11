@@ -181,6 +181,9 @@ The combined host build log is written to:
 
 More compiler-engine details are in [`CompilerEngine/README.md`](CompilerEngine/README.md).
 
+For host-only projects, the optional [host build / artifact workflow](docs/mobile-host-builds.md)
+returns device IPAs and logs, prepares matching Rustudio libraries, and verifies prebuilt-engine release profiles.
+
 ## SDK and runtime
 
 The mobile compiler requires a prepared Darwin/iPhoneOS SDK and Swift runtime layout. `XToolMobileCore` contains the SDK/runtime configuration, validation, import/extraction, and path relocation logic needed by the on-device compiler.

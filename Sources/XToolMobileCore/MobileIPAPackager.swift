@@ -46,13 +46,23 @@ public struct MobileIPAConfiguration: Sendable {
     }
 }
 
+/// A verified archive layout, not a signature or installation result.
+public struct MobileIPAReceipt: Hashable, Sendable {
+    public let productName: String
+    public let bundleIdentifier: String
+    public let minimumOSVersion: String
+    public let size: UInt64
+    public let entryCount: Int
+}
+
 public enum MobileIPAPackager {
     public static func packageUnsignedIPA(
         executableURL: URL,
         configuration: MobileIPAConfiguration,
         additionalFiles: [MobileIPAFile] = [],
         additionalInfoPlist: [String: Any] = [:],
-        outputURL: URL
+        outputURL: URL,
+        isCancelled: @Sendable () -> Bool = { false }
     ) throws {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: executableURL.path) else {
@@ -83,6 +93,7 @@ public enum MobileIPAPackager {
         ]
 
         for file in additionalFiles {
+            if isCancelled() { throw CancellationError() }
             guard fileManager.fileExists(atPath: file.sourceURL.path) else {
                 throw PackagerError.missingInput(file.sourceURL.path)
             }
@@ -121,7 +132,8 @@ public enum MobileIPAPackager {
             .appendingPathComponent(".\(UUID().uuidString).ipa")
         defer { try? fileManager.removeItem(at: temporary) }
 
-        try StoreZIP.write(entries: entries, to: temporary)
+        try StoreZIP.write(entries: entries, to: temporary, isCancelled: isCancelled)
+        if isCancelled() { throw CancellationError() }
 
         let archiveSize = ((try fileManager.attributesOfItem(atPath: temporary.path)[.size]) as? NSNumber)?
             .uint64Value ?? 0
@@ -134,6 +146,95 @@ public enum MobileIPAPackager {
         } else {
             try fileManager.moveItem(at: temporary, to: outputURL)
         }
+    }
+
+    static func validate(
+        archiveURL: URL,
+        configuration: MobileIPAConfiguration,
+        additionalPaths: [String],
+        isCancelled: @Sendable () -> Bool = { false }
+    ) throws -> MobileIPAReceipt {
+        let file = try FileHandle(forReadingFrom: archiveURL)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        func invalid(_ detail: String) -> PackagerError { .invalidArchive(detail) }
+        func read(at offset: UInt64, count: Int) throws -> [UInt8] {
+            guard offset <= size, UInt64(count) <= size - offset else { throw invalid("Truncated ZIP data") }
+            try file.seek(toOffset: offset)
+            let bytes = [UInt8](try file.read(upToCount: count) ?? Data())
+            guard bytes.count == count else { throw invalid("Truncated ZIP data") }
+            return bytes
+        }
+        func word(_ bytes: [UInt8], at i: Int) -> UInt64 {
+            UInt64(bytes[i]) | (UInt64(bytes[i + 1]) << 8)
+        }
+        func dword(_ bytes: [UInt8], at i: Int) -> UInt64 {
+            word(bytes, at: i) | (word(bytes, at: i + 2) << 16)
+        }
+        guard size >= 22 else { throw invalid("Missing ZIP end record") }
+        let end = try read(at: size - 22, count: 22)
+        guard dword(end, at: 0) == 0x06054b50, word(end, at: 4) == 0, word(end, at: 6) == 0,
+              word(end, at: 8) == word(end, at: 10), word(end, at: 20) == 0 else {
+            throw invalid("Missing or malformed ZIP end record")
+        }
+        let start = dword(end, at: 16)
+        let centralEnd = start + dword(end, at: 12)
+        let count = Int(word(end, at: 10))
+        guard centralEnd == size - 22, count == additionalPaths.count + 2 else {
+            throw invalid("ZIP directory does not match the built bundle")
+        }
+        let payload = "Payload/\(configuration.productName).app/"
+        let plistName = payload + "Info.plist"
+        let executableName = payload + configuration.executableName
+        var expected = Set([plistName, executableName] + additionalPaths.map { payload + $0 })
+        var cursor = start
+        for _ in 0..<count {
+            if isCancelled() { throw CancellationError() }
+            guard cursor + 46 <= centralEnd else { throw invalid("Truncated ZIP directory") }
+            let central = try read(at: cursor, count: 46)
+            let nameLength = Int(word(central, at: 28))
+            let length = UInt64(46 + nameLength) + word(central, at: 30) + word(central, at: 32)
+            guard dword(central, at: 0) == 0x02014b50, cursor + length <= centralEnd else {
+                throw invalid("Malformed ZIP directory entry")
+            }
+            let nameBytes = try read(at: cursor + 46, count: nameLength)
+            guard let name = String(bytes: nameBytes, encoding: .utf8), expected.remove(name) != nil else {
+                throw invalid("Unexpected or duplicate IPA entry")
+            }
+            let offset = dword(central, at: 42)
+            guard offset + 30 <= start else { throw invalid("ZIP entry is missing: \(name)") }
+            let local = try read(at: offset, count: 30)
+            let body = offset + 30 + word(local, at: 26) + word(local, at: 28)
+            let packedSize = dword(central, at: 20)
+            let dataSize = dword(central, at: 24)
+            guard dword(local, at: 0) == 0x04034b50, word(local, at: 8) == word(central, at: 10),
+                  word(local, at: 26) == UInt64(nameLength), body + packedSize <= start,
+                  try read(at: offset + 30, count: nameLength) == nameBytes else {
+                throw invalid("ZIP entry does not match its header: \(name)")
+            }
+            if name == executableName {
+                guard packedSize > 0, dataSize >= 16, (dword(central, at: 38) >> 16) & 0o111 != 0 else {
+                    throw invalid("Missing or non-executable application binary")
+                }
+            } else if name == plistName {
+                guard word(central, at: 10) == 0, packedSize == dataSize, packedSize <= 1_048_576 else {
+                    throw invalid("Unexpected Info.plist encoding")
+                }
+                let plistData = Data(try read(at: body, count: Int(packedSize)))
+                guard UInt64(CRC32.checksum(plistData)) == dword(central, at: 16),
+                      let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                      plist["CFBundleIdentifier"] as? String == configuration.bundleIdentifier,
+                      plist["CFBundleExecutable"] as? String == configuration.executableName,
+                      plist["CFBundlePackageType"] as? String == "APPL",
+                      plist["MinimumOSVersion"] as? String == configuration.minimumOSVersion else {
+                    throw invalid("Info.plist does not match the build target")
+                }
+            }
+            cursor += length
+        }
+        guard expected.isEmpty, cursor == centralEnd else { throw invalid("Incomplete app bundle") }
+        return .init(productName: configuration.productName, bundleIdentifier: configuration.bundleIdentifier,
+                     minimumOSVersion: configuration.minimumOSVersion, size: size, entryCount: count)
     }
 
     private static func makeInfoPlist(
@@ -245,7 +346,7 @@ private enum StoreZIP {
         let uncompressedSize: UInt32
     }
 
-    static func write(entries: [Entry], to outputURL: URL) throws {
+    static func write(entries: [Entry], to outputURL: URL, isCancelled: @Sendable () -> Bool) throws {
         guard entries.count <= Int(UInt16.max) else {
             throw MobileIPAPackager.PackagerError.archiveTooLarge
         }
@@ -259,6 +360,7 @@ private enum StoreZIP {
         prepared.reserveCapacity(entries.count)
 
         for entry in entries {
+            if isCancelled() { throw CancellationError() }
             guard offset <= UInt64(UInt32.max) else {
                 throw MobileIPAPackager.PackagerError.archiveTooLarge
             }
@@ -334,12 +436,12 @@ private enum StoreZIP {
                 let result: StreamResult
                 if method == deflateMethod {
                     #if canImport(Compression)
-                    result = try streamDeflatedFile(sourceURL, to: handle)
+                    result = try streamDeflatedFile(sourceURL, to: handle, isCancelled: isCancelled)
                     #else
-                    result = try streamStoredFile(sourceURL, to: handle)
+                    result = try streamStoredFile(sourceURL, to: handle, isCancelled: isCancelled)
                     #endif
                 } else {
-                    result = try streamStoredFile(sourceURL, to: handle)
+                    result = try streamStoredFile(sourceURL, to: handle, isCancelled: isCancelled)
                 }
 
                 // Critical integrity check: the streaming compressor must consume
@@ -389,6 +491,7 @@ private enum StoreZIP {
         let centralStart = UInt32(offset)
 
         for item in prepared {
+            if isCancelled() { throw CancellationError() }
             var header = Data()
             header.appendLE(UInt32(0x02014b50))
             header.appendLE(UInt16(0x031E)) // created by UNIX, ZIP 3.0
@@ -483,7 +586,7 @@ private enum StoreZIP {
         #endif
     }
 
-    private static func streamStoredFile(_ url: URL, to output: FileHandle) throws -> StreamResult {
+    private static func streamStoredFile(_ url: URL, to output: FileHandle, isCancelled: @Sendable () -> Bool) throws -> StreamResult {
         let input = try FileHandle(forReadingFrom: url)
         defer { try? input.close() }
 
@@ -491,6 +594,7 @@ private enum StoreZIP {
         var total: UInt64 = 0
 
         while true {
+            if isCancelled() { throw CancellationError() }
             let chunk = try input.read(upToCount: ioBufferSize) ?? Data()
             if chunk.isEmpty { break }
 
@@ -512,7 +616,7 @@ private enum StoreZIP {
     }
 
     #if canImport(Compression)
-    private static func streamDeflatedFile(_ url: URL, to output: FileHandle) throws -> StreamResult {
+    private static func streamDeflatedFile(_ url: URL, to output: FileHandle, isCancelled: @Sendable () -> Bool) throws -> StreamResult {
         let input = try FileHandle(forReadingFrom: url)
         defer { try? input.close() }
 
@@ -552,6 +656,7 @@ private enum StoreZIP {
         }
 
         while true {
+            if isCancelled() { throw CancellationError() }
             let sourceData = try input.read(upToCount: ioBufferSize) ?? Data()
 
             if sourceData.isEmpty {
