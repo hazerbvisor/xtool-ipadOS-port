@@ -252,6 +252,7 @@ private final class CancelDuringPackaging: @unchecked Sendable {
                 throw NSError(domain: "Invalid IPA path was accepted", code: 1)
             } catch MobileIPAPackager.PackagerError.invalidArchivePath { }
         }
+        try BuildPipelineAuditChecks.run(in: root.appendingPathComponent("BuildPipelineAudit"))
         print("PASS: dependency order, multi-file jobs, iOS runtime linkage/discovery/preflight, IPA output, failure handling, cycles and archive paths")
     }
 }

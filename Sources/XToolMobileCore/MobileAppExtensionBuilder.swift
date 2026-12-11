@@ -16,7 +16,9 @@ enum MobileAppExtensionBuilder {
         compilerRuntime: URL,
         work: URL,
         cache: URL,
-        log: @escaping @Sendable (String) -> Void,
+        frameworkSearchArguments: [String],
+        log: (String) -> Void,
+        stage: (String) throws -> Void,
         isCancelled: @escaping @Sendable () -> Bool
     ) throws -> [MobileIPAFile] {
         let fm = FileManager.default
@@ -56,7 +58,6 @@ enum MobileAppExtensionBuilder {
                 .replacingOccurrences(of: "${SWIFT_RESOURCES}", with: sdk.swiftResourceDirectory.path)
         }
 
-        log("Building app extension \(appExtension.name)")
         let targetTriple = "arm64-apple-ios\(manifest.deploymentTarget)"
         var objects: [URL] = []
         var moduleMaps: [URL] = []
@@ -66,7 +67,7 @@ enum MobileAppExtensionBuilder {
 
         for target in targets {
             try checkCancellation()
-            log("Compiling extension target \(target.name)")
+            try stage("Compiling \(appExtension.name): \(target.name)")
             let targetWork = targetRoot.appendingPathComponent(target.name, isDirectory: true)
             try fm.createDirectory(at: targetWork, withIntermediateDirectories: true)
             var seen: Set<URL> = []
@@ -87,11 +88,14 @@ enum MobileAppExtensionBuilder {
                 }
                 let object = targetWork.appendingPathComponent("native-\(index).o")
                 var args = nativeSource.frontendArguments(
-                    triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk
+                    triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk,
+                    moduleCache: cache, moduleMaps: moduleMaps
                 )
+                args += frameworkSearchArguments
                 for header in headers { args += ["-I", header.path] }
                 args += (target.cFlags ?? []).map(expand)
                 args += [nativeSource.url.path, "-o", object.path]
+                try stage("Compiling \(appExtension.name): \(nativeSource.url.lastPathComponent)")
                 try checked(
                     engine.runClangFrontend(
                         arguments: args,
@@ -128,6 +132,7 @@ enum MobileAppExtensionBuilder {
                 }
                 if let version = sdk.targetSDKVersion { args += ["-target-sdk-version", version] }
                 if let name = sdk.targetSDKName { args += ["-target-sdk-name", name] }
+                args += frameworkSearchArguments
                 for path in sdk.includeSearchPaths { args += ["-I", path.path] }
                 for path in manifest.moduleSearchPaths ?? [] { args += ["-I", try input(path).path] }
                 for path in appExtension.moduleSearchPaths ?? [] { args += ["-I", try input(path).path] }
@@ -147,6 +152,7 @@ enum MobileAppExtensionBuilder {
                     "-emit-module-path", module.path,
                     "-o", object.path,
                 ]
+                try stage("Compiling \(appExtension.name): \(target.name) (Swift)")
                 try checked(
                     engine.runSwiftFrontend(
                         arguments: args,
@@ -192,6 +198,7 @@ enum MobileAppExtensionBuilder {
                 link += ["-L", path.path]
             }
         }
+        link += frameworkSearchArguments
         link += ["-F", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path]
         for path in appExtension.librarySearchPaths ?? [] { link += ["-L", try input(path).path] }
         link += objects.map(\.path)
@@ -208,7 +215,7 @@ enum MobileAppExtensionBuilder {
         for library in appExtension.libraries ?? [] { link += ["-l" + library] }
         link += ["-o", executable.path]
 
-        log("Linking app extension \(appExtension.name)")
+        try stage("Linking app extension \(appExtension.name)")
         log("Extension linker arguments:\n" + link.map { "  " + $0 }.joined(separator: "\n"))
         try checked(
             engine.runMachOLLD(

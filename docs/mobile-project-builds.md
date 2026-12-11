@@ -80,7 +80,11 @@ Optional target settings:
 
 Optional app settings:
 
-- `linkFiles`: existing object/static-library files to pass to LLD.
+- `linkFiles`: existing objects and static or dynamic libraries to pass to LLD.
+  Package custom dynamic libraries at their runtime paths as well.
+- `binaryFrameworks`: checksum-pinned XCFramework archives. XTool links the
+  arm64 iOS slice and automatically embeds dynamic framework runtimes. Sign
+  them as part of signing the resulting IPA.
 - `librarySearchPaths`, `moduleSearchPaths`, `libraries`, `frameworks`.
 - `resources`: files or directory trees and their destinations within the app.
 - `infoPlist`: project-relative custom plist (privacy strings, URL schemes, etc.).
@@ -151,8 +155,10 @@ targets directly.
 
 For custom static libraries not present in Objects.LinkFileList, supply
 `--link-file /path/to/library.a`; `--framework` and `--library` are repeatable.
-Custom dynamic libraries must be available under the host build directory with
-their `@rpath` name. Asset catalogs, storyboards, Metal shaders and other resources
+Custom dynamic libraries and frameworks must be available under the host build
+directory at their `@rpath` paths. The exporter retains the link inputs and the
+paths under the app's `Frameworks/` directory, including the enclosing bundle
+for a framework. Asset catalogs, storyboards, Metal shaders and other resources
 requiring Apple build tools must be compiled on the host and supplied as assets;
 this exporter is not an Xcode project or build-plugin runner.
 

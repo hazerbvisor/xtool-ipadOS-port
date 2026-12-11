@@ -83,7 +83,7 @@ public enum MobileProjectBuilder {
         let logFile = try FileHandle(forWritingTo: logURL)
         defer { try? logFile.close() }
 
-        func report(_ line: String) {
+        let report: @Sendable (String) -> Void = { line in
             try? logFile.write(contentsOf: Data((line + "\n").utf8))
             try? logFile.synchronize()
             log(line)
@@ -133,6 +133,23 @@ public enum MobileProjectBuilder {
         do {
             try stage("Preparing build")
 
+            let binaryFrameworks: [ResolvedMobileBinaryFramework]
+            if let specifications = manifest.binaryFrameworks, !specifications.isEmpty {
+                try stage("Resolving binary frameworks")
+                // Use an app-owned build cache, not files supplied by a project snapshot.
+                binaryFrameworks = try MobileBinaryFrameworkResolver.resolve(
+                    specifications,
+                    cacheDirectory: outputDirectory,
+                    log: report,
+                    isCancelled: isCancelled
+                )
+            } else {
+                binaryFrameworks = []
+            }
+            try checkCancellation()
+            let frameworkSearchArguments = binaryFrameworks.flatMap { ["-F", $0.searchPath.path] }
+            let embeddedFrameworks = try binaryFrameworks.flatMap { try $0.embeddedFiles() }
+
             let nativeArtifacts = try MobileNativeArtifacts.resolve(
                 manifest.nativeArtifacts, root: project.root, deploymentTarget: manifest.deploymentTarget
             )
@@ -179,8 +196,10 @@ public enum MobileProjectBuilder {
                     let object = targetWork.appendingPathComponent("native-\(index).o")
                     let source = nativeSource.url
                     var args = nativeSource.frontendArguments(
-                        triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk
+                        triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk,
+                        moduleCache: cache, moduleMaps: moduleMaps
                     )
+                    args += frameworkSearchArguments
                     for header in headers { args += ["-I", header.path] }
                     args += (target.cFlags ?? []).map(expand)
                     args += [source.path, "-o", object.path]
@@ -221,6 +240,7 @@ public enum MobileProjectBuilder {
                     }
                     if let version = sdk.targetSDKVersion { args += ["-target-sdk-version", version] }
                     if let name = sdk.targetSDKName { args += ["-target-sdk-name", name] }
+                    args += frameworkSearchArguments
                     for path in sdk.includeSearchPaths { args += ["-I", path.path] }
                     for path in manifest.moduleSearchPaths ?? [] { args += ["-I", try input(path).path] }
                     for header in headers { args += ["-Xcc", "-I", "-Xcc", header.path] }
@@ -293,6 +313,7 @@ public enum MobileProjectBuilder {
                     link += ["-L", path.path]
                 }
             }
+            link += frameworkSearchArguments
             link += ["-F", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path]
             for path in manifest.librarySearchPaths ?? [] { link += ["-L", try input(path).path] }
             link += objects.map(\.path)
@@ -300,7 +321,11 @@ public enum MobileProjectBuilder {
             for path in manifest.linkFiles ?? [] { link.append(try input(path).path) }
             link.append(compilerRuntime.path)
             link += ["-lSystem", "-lobjc", "-lc++"]
-            for framework in manifest.frameworks ?? [] { link += ["-framework", framework] }
+            var linkedFrameworks: Set<String> = []
+            for framework in (manifest.frameworks ?? []) + binaryFrameworks.map(\.name)
+                where linkedFrameworks.insert(framework).inserted {
+                link += ["-framework", framework]
+            }
             for library in manifest.libraries ?? [] { link += ["-l" + library] }
             // Mach-O object LC_LINKER_OPTION records carry Swift/framework autolinks.
             link += ["-o", executable.path]
@@ -330,7 +355,7 @@ public enum MobileProjectBuilder {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
             try checkCancellation()
 
-            var files: [MobileIPAFile] = []
+            var files = embeddedFrameworks
 
             // Build each extension as a separate Mach-O executable. Keeping this out
             // of the host link prevents extension-only objects from leaking into the
@@ -347,7 +372,9 @@ public enum MobileProjectBuilder {
                     compilerRuntime: compilerRuntime,
                     work: work,
                     cache: cache,
-                    log: log,
+                    frameworkSearchArguments: frameworkSearchArguments,
+                    log: report,
+                    stage: stage,
                     isCancelled: isCancelled
                 )
                 files.append(contentsOf: extensionFiles)

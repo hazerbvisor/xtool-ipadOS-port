@@ -30,6 +30,7 @@ cd "$ROOT"
   Tests/MobileProjectTests/SDKFrameworkProbeChecks.swift \
   Tests/MobileProjectTests/BuildDiscoveryChecks.swift \
   Tests/MobileProjectTests/NativeArtifactChecks.swift \
+  Tests/MobileProjectTests/BuildPipelineAuditChecks.swift \
   Tests/MobileProjectTests/ProjectPipelineChecks.swift
 "$TEST_WORK/project-checks"
 python3 -m unittest discover -s Tests/MobileProjectTests -p 'test_*.py'

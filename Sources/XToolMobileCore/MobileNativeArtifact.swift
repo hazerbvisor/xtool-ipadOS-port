@@ -154,7 +154,10 @@ struct MobileClangProjectSource {
         self.url = url
     }
 
-    func frontendArguments(triple: String, deploymentTarget: String, sdk: MobileSwiftSDKConfiguration) -> [String] {
+    func frontendArguments(
+        triple: String, deploymentTarget: String, sdk: MobileSwiftSDKConfiguration,
+        moduleCache: URL, moduleMaps: [URL]
+    ) -> [String] {
         var args = [
             "-triple", triple,
             "-emit-obj",
@@ -185,7 +188,12 @@ struct MobileClangProjectSource {
             "-iframework", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path,
         ]
         if language.hasPrefix("objective-c") {
-            args += ["-fobjc-runtime=ios-\(deploymentTarget)", "-fobjc-arc"]
+            args += [
+                "-fobjc-runtime=ios-\(deploymentTarget)", "-fobjc-arc",
+                "-fmodules", "-fimplicit-module-maps",
+                "-fmodules-cache-path=\(moduleCache.appendingPathComponent("NativeClang").path)",
+            ]
+            args += moduleMaps.map { "-fmodule-map-file=\($0.path)" }
         }
         return args
     }

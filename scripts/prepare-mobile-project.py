@@ -200,6 +200,29 @@ def macho_dependencies(executable):
     return names
 
 
+def stage_dynamic_dependency(install_name, inputs):
+    """Retain dyld's relative path and put the actual binary in the link graph."""
+    relative = install_name.removeprefix('@rpath/')
+    components = relative.split('/')
+    if any(part in ('', '.', '..') or '\\' in part for part in components):
+        raise ValueError(f'Invalid relative install name: {install_name}')
+    binary = inputs.build.joinpath(*components)
+    if not binary.is_file():
+        raise ValueError(f'Dynamic dependency must be supplied in build directory: {install_name}')
+
+    # Framework executables normally have no suffix. Copy both that exact
+    # linker input and its enclosing bundle (Info.plist, resources, etc.).
+    for index, part in enumerate(components[:-1]):
+        if part.endswith('.framework'):
+            bundle = components[:index + 1]
+            resource = {'path': inputs.copy(inputs.build.joinpath(*bundle)),
+                        'destination': 'Frameworks/' + '/'.join(bundle)}
+            break
+    else:
+        resource = {'path': inputs.copy(binary), 'destination': 'Frameworks/' + relative}
+    return inputs.copy(binary), resource
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, default=Path.cwd())
@@ -306,6 +329,8 @@ def main():
         for bundle in build.glob('*.bundle'):
             resources.append({'path': inputs.copy(bundle), 'destination': bundle.name})
         frameworks, libraries = set(args.framework), set(args.library)
+        dynamic_inputs = {}
+        dynamic_resources = {}
         for install in install_names:
             if install.startswith('/System/Library/Frameworks/'):
                 frameworks.add(install.split('/')[4].removesuffix('.framework'))
@@ -314,16 +339,16 @@ def main():
                 if name not in ('System.B', 'objc.A', 'c++', 'c++.1'):
                     libraries.add(name)
             elif install.startswith('@rpath/'):
-                library = build / install.removeprefix('@rpath/')
-                if not library.is_file():
-                    raise ValueError(f'Dynamic dependency must be supplied in build directory: {install}')
-                resources.append({'path': inputs.copy(library), 'destination': 'Frameworks/' + library.name})
+                link_input, resource = stage_dynamic_dependency(install, inputs)
+                dynamic_inputs[link_input] = None
+                dynamic_resources[resource['destination']] = resource
             else:
                 raise ValueError(f'Unsupported dependency install name: {install}')
         manifest = {'schemaVersion': 1, 'name': args.product, 'bundleIdentifier': args.bundle_id,
                     'deploymentTarget': args.deployment_target, 'executableTarget': target, 'targets': targets,
-                    'linkFiles': [inputs.copy(p) for p in native], 'frameworks': sorted(frameworks),
-                    'libraries': sorted(libraries), 'resources': resources}
+                    'linkFiles': [inputs.copy(p) for p in native] + list(dynamic_inputs),
+                    'frameworks': sorted(frameworks), 'libraries': sorted(libraries),
+                    'resources': resources + list(dynamic_resources.values())}
         if args.product == 'XToolMobileApp':
             manifest.update(reuseCompilerEngine=True, reuseBundledRuntime=True)
         inputs.finish_modulemaps()

@@ -11,30 +11,134 @@ struct ResolvedMobileBinaryFramework: Sendable {
     let frameworkURL: URL
 
     var searchPath: URL { frameworkURL.deletingLastPathComponent() }
+
+    /// Static XCFramework slices are linked into the app. Dylibs also need
+    /// their complete runtime bundle at the install-name path for dyld.
+    func embeddedFiles() throws -> [MobileIPAFile] {
+        let fm = FileManager.default
+        let root = frameworkURL.resolvingSymlinksInPath().standardizedFileURL
+        let binary = root.appendingPathComponent(name)
+        guard try binary.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw MobileProjectBuildError.invalid("Missing executable for \(name).framework")
+        }
+        guard try isDynamic(binary) else { return [] }
+
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                         options: [.skipsHiddenFiles]) else {
+            throw MobileProjectBuildError.invalid("Cannot read \(name).framework")
+        }
+        let prefix = root.path + "/"
+        let developmentFiles: Set<String> = ["Headers", "PrivateHeaders", "Modules", "_CodeSignature"]
+        var files: [MobileIPAFile] = []
+        for case let item as URL in walker {
+            let values = try item.resourceValues(forKeys: keys)
+            if developmentFiles.contains(item.lastPathComponent) {
+                if values.isDirectory == true { walker.skipDescendants() }
+                continue
+            }
+            // The ZIP resolver materializes valid framework symlinks on import.
+            let canonical = item.resolvingSymlinksInPath().standardizedFileURL
+            guard values.isSymbolicLink != true, canonical.path.hasPrefix(prefix) else {
+                throw MobileProjectBuildError.invalid("Invalid file in \(name).framework: \(item.lastPathComponent)")
+            }
+            if values.isRegularFile == true {
+                let relative = String(canonical.path.dropFirst(prefix.count))
+                files.append(.init(sourceURL: canonical,
+                    relativePath: "Frameworks/\(root.lastPathComponent)/\(relative)",
+                    isExecutable: item.lastPathComponent == name || fm.isExecutableFile(atPath: item.path)))
+            }
+        }
+        guard files.contains(where: { $0.sourceURL.path == binary.path }) else {
+            throw MobileProjectBuildError.invalid("Cannot package the \(name).framework executable")
+        }
+        return files.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    private func isDynamic(_ binary: URL) throws -> Bool {
+        let file = try FileHandle(forReadingFrom: binary)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        func invalid() -> MobileProjectBuildError {
+            .invalid("\(name).framework does not contain a supported arm64 iOS library")
+        }
+        func read(_ count: Int, at offset: UInt64) throws -> [UInt8] {
+            guard offset <= length, UInt64(count) <= length - offset else { throw invalid() }
+            try file.seek(toOffset: offset)
+            let bytes = [UInt8](try file.read(upToCount: count) ?? Data())
+            guard bytes.count == count else { throw invalid() }
+            return bytes
+        }
+        func word(_ bytes: [UInt8], at offset: Int, count: Int = 4, littleEndian: Bool) -> UInt64 {
+            (0..<count).reduce(UInt64(0)) { value, index in
+                value | (UInt64(bytes[offset + index]) << (8 * (littleEndian ? index : count - 1 - index)))
+            }
+        }
+        func classify(at offset: UInt64, size: UInt64) throws -> Bool {
+            guard size >= 8 else { throw invalid() }
+            if try read(8, at: offset).elementsEqual("!<arch>\n".utf8) { return false }
+            guard size >= 32 else { throw invalid() }
+            let entry = try read(32, at: offset)
+            guard word(entry, at: 0, littleEndian: true) == 0xfeedfacf,
+                  word(entry, at: 4, littleEndian: true) == 0x0100000c,
+                  (word(entry, at: 8, littleEndian: true) & 0xffffff) <= 1 else { throw invalid() }
+            switch word(entry, at: 12, littleEndian: true) {
+            case 6: return true  // MH_DYLIB
+            case 1: return false // MH_OBJECT
+            default: throw invalid()
+            }
+        }
+
+        let header = try read(8, at: 0)
+        let magic = word(header, at: 0, littleEndian: false)
+        guard [0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca].contains(magic) else {
+            return try classify(at: 0, size: length)
+        }
+        let littleEndian = magic == 0xbebafeca || magic == 0xbfbafeca
+        let wide = magic == 0xcafebabf || magic == 0xbfbafeca
+        let stride = wide ? 32 : 20
+        let count = word(header, at: 4, littleEndian: littleEndian)
+        guard count <= 64, count * UInt64(stride) <= length - 8 else { throw invalid() }
+        for i in 0..<count {
+            let entry = try read(stride, at: 8 + i * UInt64(stride))
+            guard word(entry, at: 0, littleEndian: littleEndian) == 0x0100000c,
+                  (word(entry, at: 4, littleEndian: littleEndian) & 0xffffff) <= 1 else { continue }
+            let sizeWidth = wide ? 8 : 4
+            let offset = word(entry, at: 8, count: sizeWidth, littleEndian: littleEndian)
+            let size = word(entry, at: 8 + sizeWidth, count: sizeWidth, littleEndian: littleEndian)
+            guard offset <= length, size <= length - offset else { throw invalid() }
+            return try classify(at: offset, size: size)
+        }
+        throw invalid()
+    }
 }
 
 enum MobileBinaryFrameworkResolver {
     static func resolve(
         _ specifications: [MobileAppManifest.BinaryFramework],
         cacheDirectory: URL,
-        log: @escaping @Sendable (String) -> Void = { _ in }
+        log: @Sendable (String) -> Void = { _ in },
+        isCancelled: @Sendable () -> Bool = { false }
     ) throws -> [ResolvedMobileBinaryFramework] {
         guard !specifications.isEmpty else { return [] }
 
         let fm = FileManager.default
-        let cacheRoot = cacheDirectory.appendingPathComponent("binary-frameworks", isDirectory: true)
+        let cacheRoot = cacheDirectory.appendingPathComponent("BinaryFrameworks", isDirectory: true)
         try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
 
         return try specifications.map { specification in
+            if isCancelled() { throw CancellationError() }
             let checksum = specification.checksum.lowercased()
-            let artifactRoot = cacheRoot.appendingPathComponent(checksum, isDirectory: true)
+            let artifactRoot = cacheRoot.appendingPathComponent("\(checksum)-\(specification.name)", isDirectory: true)
             let marker = artifactRoot.appendingPathComponent("resolved-framework.txt")
 
             if let relativePath = try? String(contentsOf: marker, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !relativePath.isEmpty {
-                let cached = artifactRoot.appendingPathComponent(relativePath)
-                if fm.fileExists(atPath: cached.path) {
+                let cached = artifactRoot.appendingPathComponent(relativePath).resolvingSymlinksInPath().standardizedFileURL
+                if cached.path.hasPrefix(artifactRoot.resolvingSymlinksInPath().standardizedFileURL.path + "/"),
+                   cached.lastPathComponent == "\(specification.name).framework",
+                   fm.fileExists(atPath: cached.appendingPathComponent(specification.name).path) {
                     log("Binary framework cache hit: \(specification.name)")
                     return ResolvedMobileBinaryFramework(name: specification.name, frameworkURL: cached)
                 }
@@ -61,6 +165,7 @@ enum MobileBinaryFrameworkResolver {
                 )
             }
 
+            if isCancelled() { throw CancellationError() }
             let actualChecksum = MobileSHA256.hexDigest(archiveData)
             guard actualChecksum == checksum else {
                 throw MobileProjectBuildError.invalid(
@@ -69,11 +174,10 @@ enum MobileBinaryFrameworkResolver {
             }
             log("Verified SHA-256: \(specification.name)")
 
-            let archiveURL = temporary.appendingPathComponent("artifact.zip")
-            try archiveData.write(to: archiveURL, options: .atomic)
             let extracted = temporary.appendingPathComponent("extracted", isDirectory: true)
             try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
             try MobileZIPExtractor.extract(archiveData, to: extracted)
+            if isCancelled() { throw CancellationError() }
 
             let xcframework = try findXCFramework(in: extracted, fileManager: fm)
             let framework = try selectDeviceFramework(
@@ -186,6 +290,10 @@ enum MobileBinaryFrameworkResolver {
         }
 
         if libraryURL.pathExtension.lowercased() == "framework" {
+            guard libraryURL.lastPathComponent == "\(expectedName).framework",
+                  fileManager.fileExists(atPath: libraryURL.appendingPathComponent(expectedName).path) else {
+                throw MobileProjectBuildError.invalid("XCFramework does not contain \(expectedName).framework/\(expectedName)")
+            }
             return libraryURL
         }
 

@@ -60,23 +60,43 @@ public enum MobileBuildLogRecovery {
         case .cancelled: summary = "Previous build was cancelled."
         }
 
-        // Captures live at the build root (linker) or Targets/<target>.
-        // Also retain support for older builds with <target> at the root.
-        // Do not traverse module caches, which can contain thousands of files.
-        var diagnostics: [URL] = []
-        for child in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey]) {
-            if child.pathExtension == "stderr" { diagnostics.append(child) }
-            if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-               !["Modules", "ModuleCache"].contains(child.lastPathComponent) {
-                diagnostics += (try fm.contentsOfDirectory(at: child, includingPropertiesForKeys: nil))
-                    .filter { $0.pathExtension == "stderr" }
-                if child.lastPathComponent == "Targets" {
-                    for target in try fm.contentsOfDirectory(at: child, includingPropertiesForKeys: [.isDirectoryKey]) {
-                        guard (try? target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-                        diagnostics += (try fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil))
-                            .filter { $0.pathExtension == "stderr" }
-                    }
+        // Visit only known build locations, not resources or module caches.
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
+        func items(in folder: URL) throws -> [URL] {
+            try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+        }
+        func isDirectory(_ url: URL) -> Bool {
+            guard let values = try? url.resourceValues(forKeys: keys) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink != true
+        }
+        func captures(_ items: [URL]) -> [URL] {
+            items.filter { item in
+                guard item.pathExtension == "stderr",
+                      let values = try? item.resourceValues(forKeys: keys) else { return false }
+                return values.isRegularFile == true && values.isSymbolicLink != true
+            }
+        }
+        func targetCaptures(in folder: URL) throws -> [URL] {
+            try items(in: folder).filter(isDirectory).flatMap { try captures(items(in: $0)) }
+        }
+
+        let children = try items(in: directory)
+        var diagnostics = captures(children)
+        for child in children where isDirectory(child) {
+            switch child.lastPathComponent {
+            case "Targets":
+                diagnostics += try targetCaptures(in: child)
+            case "AppExtensions":
+                for product in try items(in: child).filter(isDirectory) {
+                    diagnostics += try captures(items(in: product))
+                    let targets = product.appendingPathComponent("Targets", isDirectory: true)
+                    if isDirectory(targets) { diagnostics += try targetCaptures(in: targets) }
                 }
+            case "Modules", "ModuleCache", "Products":
+                continue
+            default:
+                // Older releases wrote captures under <target> at the root.
+                diagnostics += try captures(items(in: child))
             }
         }
         let reportURL = directory.appendingPathComponent("recovered-build-log.txt")

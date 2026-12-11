@@ -97,7 +97,22 @@ class PreparationTests(unittest.TestCase):
         product = self.build / 'App.product'
         product.mkdir()
         (product / 'Objects.LinkFileList').write_text(shlex.join([str(native), str(swift_object)]))
-        (self.build / 'App').write_bytes(struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 2, 0, 0, 0, 0))
+        def load_command(install_name):
+            name = install_name.encode() + bytes(1)
+            length = (24 + len(name) + 7) // 8 * 8
+            return struct.pack('<6I', 0xc, length, 24, 0, 0, 0) + name.ljust(length - 24, bytes(1))
+
+        framework = self.build / 'Example.framework'
+        framework.mkdir()
+        (framework / 'Example').write_bytes(b'dynamic framework link input')
+        (framework / 'Info.plist').write_text('bundle metadata')
+        dylib = self.build / 'Nested' / 'libExample.dylib'
+        dylib.parent.mkdir()
+        dylib.write_bytes(b'dynamic link input')
+        commands = (load_command('@rpath/Example.framework/Example')
+                    + load_command('@rpath/Nested/libExample.dylib'))
+        header = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 2, 2, len(commands), 0, 0)
+        (self.build / 'App').write_bytes(header + commands)
         bundle = self.build / 'App_Data.bundle'
         bundle.mkdir()
         (bundle / 'message.txt').write_text('hello')
@@ -116,7 +131,13 @@ class PreparationTests(unittest.TestCase):
             prepare.main()
         exported = json.loads((self.output / 'xtool-mobile.json').read_text())
         self.assertEqual(len(exported['targets']), 1)
-        self.assertEqual(len(exported['linkFiles']), 1)
+        self.assertEqual(len(exported['linkFiles']), 3)
+        self.assertIn('PreparedBuild/Example.framework/Example', exported['linkFiles'])
+        self.assertIn('PreparedBuild/Nested/libExample.dylib', exported['linkFiles'])
+        resources = {row['destination']: self.output / row['path'] for row in exported['resources']}
+        self.assertTrue((resources['Frameworks/Example.framework'] / 'Info.plist').is_file())
+        self.assertTrue((resources['Frameworks/Example.framework'] / 'Example').is_file())
+        self.assertTrue(resources['Frameworks/Nested/libExample.dylib'].is_file())
         self.assertTrue(exported['linkFiles'][0].endswith('Native.c.o'))
         self.assertTrue((self.output / exported['targets'][0]['sources'][0]).is_file())
         self.assertTrue((self.output / exported['resources'][0]['path'] / 'message.txt').is_file())
