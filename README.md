@@ -157,7 +157,7 @@ See [`docs/mobile-ide-features.md`](docs/mobile-ide-features.md) for connection 
 - **Workspace Tools → SDK** lists public framework names. Run an opt-in probe to check Swift import and Mach-O linkage separately. A pass does not establish that the framework's capabilities or entitlements will work in an installed app.
 - **Mixed languages:** Swift and Clang remain the local build backends. Add prebuilt Rust, Zig, or other validated iOS libraries and objects using the [native artifact format](docs/MOBILE-NATIVE-ARTIFACTS.md). This does not run Rust or Zig compilers on iPad.
 - **Compiler update:** The opt-in [Swift 6.4.3 / iPhoneOS 27.2 lane](CompilerEngine/SWIFT-6.4.md) uses a separate engine, runtime, and output. A prepared Xcode 27.2 SDK bundle is required. Do not replace a working compiler IPA until the replacement has been built, signed and tested.
-- **Verification:** The manual **XTool Mobile 2.0 checks** workflow runs the fixture suite and compiles the app sources using the existing Mac workflow toolchain. It does not publish, sign or verify an IPA on a device.
+- **Verification:** Run `bash scripts/check-mobile-workspace.sh --fixtures` locally, then `--ios` on a Mac to compile the unsigned app sources. See [preview checks and Rustudio kit builds](docs/mobile-preview-ci.md) for explicit GitHub Actions runs without merging to main. These checks do not sign, install, or run the app on an iPad.
 
 ## Compiler engine
 

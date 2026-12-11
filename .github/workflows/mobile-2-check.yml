@@ -2,31 +2,28 @@ name: XTool Mobile 2.0 checks
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['xtool-ci/run-mobile-checks']
 
 permissions:
   contents: read
 
 jobs:
   mobile-source:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/configure-xcode
+        with:
+          persist-credentials: false
       - name: Verify mobile pipeline fixtures
         run: |
-          bash scripts/test-mobile-project.sh
-          bash scripts/test-mobile-swift-6.4-preflight.sh
-          bash scripts/test-mobile-swift-6.4-recovery.sh
+          bash scripts/check-mobile-workspace.sh --fixtures
       - name: Type-check and build iOS app sources
         run: |
           set -o pipefail
-          xcodebuild build \
-            -scheme XToolMobileApp \
-            -destination 'generic/platform=iOS' \
-            -skipMacroValidation -skipPackagePluginValidation \
-            CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tee mobile-2-ios.log
+          bash scripts/check-mobile-workspace.sh --ios 2>&1 | tee mobile-2-ios.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -6,33 +6,35 @@ on:
       rustudio_revision:
         description: Exact rustudio-tweaks commit containing xtool-mobile.json
         type: string
-        required: true
-        default: 12a52a6d1cb6cc5d465197b1d64ec31307fd211e
+        required: false
+  push:
+    branches: ['xtool-ci/run-rustudio-kit']
 
 permissions:
   contents: read
 
 jobs:
   rustudio-kit:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Require an exact Rustudio revision
+      - name: Resolve exact Rustudio source revision
+        id: source
         shell: bash
         env:
-          REVISION: "${{ inputs.rustudio_revision }}"
+          REVISION: ${{ inputs.rustudio_revision }}
         run: |
-          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "Enter a full lowercase Git commit SHA."
-            exit 1
-          }
+          set -euo pipefail
+          revision="$(python3 scripts/rustudio-kit-revision.py "$REVISION")"
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
         with:
           repository: hazerbvisor/rustudio-tweaks
-          ref: ${{ inputs.rustudio_revision }}
+          ref: ${{ steps.source.outputs.revision }}
           path: rustudio-source
           persist-credentials: false
       - name: Build matching Rustudio arm64 library and import kit
