@@ -16,6 +16,12 @@ import tempfile
 import zipfile
 
 ARCHIVE_PATH = 'target/aarch64-apple-ios/release/librustudio_ios.a'
+# Keep these caps in sync with MobileWorkspaceImport.swift.
+MAX_RUSTUDIO_LIBRARY = 384 * 1024 * 1024
+MAX_WORKSPACE_FILE = 64 * 1024 * 1024
+MAX_WORKSPACE_TOTAL = 512 * 1024 * 1024
+MAX_WORKSPACE_ZIP = 200 * 1024 * 1024
+MAX_WORKSPACE_ENTRIES = 8192
 PROFILES = {
     'swift-6.3.2-ios-26.5': ('6.3.2', '26.5', 'swift-sdk-v7-validated-swift-shims'),
     'swift-6.4.3-ios-27.2': ('6.4.3', '27.2', 'swift-sdk-v8-swift643-ios272'),
@@ -248,6 +254,9 @@ def rustudio_kit(args, project, output, state):
     if checkout_state(project) != state:
         raise ValueError('Rustudio source changed while the archive was compiling.')
     library = within(project, Path(ARCHIVE_PATH))
+    library_size = library.stat().st_size
+    if library_size > MAX_RUSTUDIO_LIBRARY:
+        raise ValueError('Rustudio library exceeds the 384 MiB XTool workspace limit. Build and transfer a device IPA instead.')
     minimum = check_archive(library, deployment)
     kit = output / 'Rustudio-XTool.zip'
     files = ['xtool-mobile.json', 'Cargo.lock', 'LICENSE', 'api-dump.json',
@@ -257,12 +266,34 @@ def rustudio_kit(args, project, output, state):
         files += [str(path.relative_to(project)) for path in sorted(plugins.rglob('*')) if path.is_file() and not path.is_symlink()]
     receipt = {'schemaVersion': 1, 'sourceRevision': revision, 'swiftBridge': 'tools/ios/Sources',
                'target': 'aarch64-apple-ios', 'minimumIOS': minimum,
-               'path': ARCHIVE_PATH, 'sha256': digest(library), 'byteCount': library.stat().st_size}
-    with zipfile.ZipFile(kit, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-        for name in files:
-            archive.write(within(project, Path(name)), 'Rustudio-XTool/' + name)
-        archive.write(library, 'Rustudio-XTool/' + ARCHIVE_PATH)
-        archive.writestr('Rustudio-XTool/rustudio-library.json', json.dumps(receipt, indent=2) + '\n')
+               'path': ARCHIVE_PATH, 'sha256': digest(library), 'byteCount': library_size}
+    receipt_data = (json.dumps(receipt, indent=2) + '\n').encode('utf-8')
+    total = library_size + len(receipt_data)
+    input_files = []
+    directory_names = set()
+    for name in [*files, ARCHIVE_PATH, 'rustudio-library.json']:
+        directory_names.update(PurePosixPath(name).parents)
+    if len(files) + 2 + len(directory_names) > MAX_WORKSPACE_ENTRIES:
+        raise ValueError('The Rustudio kit exceeds the mobile workspace entry limit.')
+    for name in files:
+        path = within(project, Path(name))
+        size = path.stat().st_size
+        if size > MAX_WORKSPACE_FILE:
+            raise ValueError(f'Rustudio kit file exceeds the 64 MiB workspace file limit: {name}')
+        total += size
+        input_files.append((name, path))
+    if total > MAX_WORKSPACE_TOTAL:
+        raise ValueError('The Rustudio kit exceeds the 512 MiB expanded workspace limit. Build a device IPA instead.')
+    with zipfile.ZipFile(kit, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=False) as archive:
+        for name, path in input_files:
+            archive.write(path, 'Rustudio-XTool/' + name)
+        # Small entries keep their normal compression. An oversized static
+        # archive is stored so the iPad can copy it in bounded chunks.
+        library_compression = zipfile.ZIP_STORED if library_size > MAX_WORKSPACE_FILE else zipfile.ZIP_DEFLATED
+        archive.write(library, 'Rustudio-XTool/' + ARCHIVE_PATH, compress_type=library_compression)
+        archive.writestr('Rustudio-XTool/rustudio-library.json', receipt_data)
+    if kit.stat().st_size > MAX_WORKSPACE_ZIP:
+        print('Kit exceeds the 200 MiB direct ZIP limit. Extract it in Files and open the Rustudio-XTool folder in XTool.')
     produce_receipt(output, checkout=state, mode='rustudio-kit',
                     assets=[('rustudioProject', kit), ('buildLog', log)])
 

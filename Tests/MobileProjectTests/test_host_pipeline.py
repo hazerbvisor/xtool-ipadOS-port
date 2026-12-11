@@ -134,19 +134,44 @@ class HostPipelineTests(unittest.TestCase):
                         'commit', '-qm', 'Rustudio fixture'], check=True)
         source = host.checkout_state(self.project)
         artifact_bytes = library(('device.o/', image(kind=1)))
-        output = self.root / 'kit'
-        output.mkdir()
-        def fake_cargo(argv, *, cwd, log, env):
-            self.assertEqual(argv[-3:], ['--locked', '--target', 'aarch64-apple-ios'])
-            self.assertEqual(env['IPHONEOS_DEPLOYMENT_TARGET'], '16.0')
-            destination = cwd / host.ARCHIVE_PATH
-            destination.parent.mkdir(parents=True)
-            destination.write_bytes(artifact_bytes)
-            log.write_text('Fixture Cargo output (no real host build)\n')
-        with patch.object(host.sys, 'platform', 'darwin'), patch.object(host, 'run', fake_cargo):
-            host.rustudio_kit(types.SimpleNamespace(), self.project, output, source)
-        with zipfile.ZipFile(output / 'Rustudio-XTool.zip') as kit:
-            self.assertEqual(kit.read('Rustudio-XTool/' + host.ARCHIVE_PATH), artifact_bytes)
-            receipt = json.loads(kit.read('Rustudio-XTool/rustudio-library.json'))
-            self.assertEqual((receipt['sourceRevision'], receipt['sha256']),
-                             (source[0], hashlib.sha256(artifact_bytes).hexdigest()))
+        entry_name = 'Rustudio-XTool/' + host.ARCHIVE_PATH
+        for large in (False, True):
+            with self.subTest(large=large):
+                output = self.root / ('large-kit' if large else 'kit')
+                output.mkdir()
+
+                def fake_cargo(argv, *, cwd, log, env):
+                    self.assertEqual(argv[-3:], ['--locked', '--target', 'aarch64-apple-ios'])
+                    self.assertEqual(env['IPHONEOS_DEPLOYMENT_TARGET'], '16.0')
+                    destination = cwd / host.ARCHIVE_PATH
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(artifact_bytes)
+                    if large:
+                        with destination.open('r+b') as handle:
+                            size = host.MAX_WORKSPACE_FILE
+                            handle.seek(8 + 48)
+                            handle.write(f'{size:<10}'.encode('ascii'))
+                            handle.truncate(8 + 60 + size)
+                    log.write_text('Fixture Cargo output (no real host build)\n')
+
+                with patch.object(host.sys, 'platform', 'darwin'), patch.object(host, 'run', fake_cargo):
+                    host.rustudio_kit(types.SimpleNamespace(), self.project, output, source)
+                source_archive = self.project / host.ARCHIVE_PATH
+                with zipfile.ZipFile(output / 'Rustudio-XTool.zip') as kit:
+                    library_info = kit.getinfo(entry_name)
+                    self.assertEqual(library_info.compress_type, zipfile.ZIP_STORED if large else zipfile.ZIP_DEFLATED)
+                    if large:
+                        self.assertGreater(library_info.file_size, host.MAX_WORKSPACE_FILE)
+                    else:
+                        self.assertEqual(kit.read(entry_name), artifact_bytes)
+                    receipt = json.loads(kit.read('Rustudio-XTool/rustudio-library.json'))
+                    self.assertEqual((receipt['sourceRevision'], receipt['sha256'], receipt['byteCount']),
+                                     (source[0], host.digest(source_archive), library_info.file_size))
+
+        rejected = self.root / 'too-large'
+        rejected.mkdir()
+        with patch.object(host.sys, 'platform', 'darwin'), patch.object(host, 'run', fake_cargo), \
+                patch.object(host, 'MAX_RUSTUDIO_LIBRARY', host.MAX_WORKSPACE_FILE):
+            with self.assertRaisesRegex(ValueError, 'workspace limit'):
+                host.rustudio_kit(types.SimpleNamespace(), self.project, rejected, source)
+        self.assertFalse((rejected / 'Rustudio-XTool.zip').exists())

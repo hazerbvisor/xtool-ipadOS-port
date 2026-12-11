@@ -34,6 +34,7 @@ cd "$ROOT"
   Sources/XToolMobileCore/MobileGitHubSnapshot.swift \
   Sources/XToolMobileCore/MobileGitReview.swift \
   Tests/MobileProjectTests/WorkspaceImportChecks.swift \
+  Tests/MobileProjectTests/RustudioKitImportChecks.swift \
   Sources/XToolMobileCore/MobileIPAPackager.swift \
   Tests/MobileProjectTests/XcodeImportChecks.swift \
   Tests/MobileProjectTests/SDKSelectionChecks.swift \

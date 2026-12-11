@@ -71,6 +71,7 @@ private final class CancelDuringPackaging: @unchecked Sendable {
         try HostAndSwiftPMChecks.run(in: root.appendingPathComponent("Host-And-SwiftPM"))
         try BuildDiscoveryChecks.run(in: root.appendingPathComponent("BuildDiscovery"))
         try WorkspaceImportChecks.run(in: root.appendingPathComponent("WorkspaceImport"))
+        try RustudioKitImportChecks.run(in: root.appendingPathComponent("RustudioKitImport"))
         try NativeArtifactChecks.run(in: root.appendingPathComponent("NativeArtifacts"))
         try SDKFrameworkProbeChecks.run(in: root.appendingPathComponent("FrameworkProbes"))
         try workspaceChecks(in: root.appendingPathComponent("WorkspaceChecks"))

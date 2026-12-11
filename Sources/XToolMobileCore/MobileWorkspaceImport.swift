@@ -5,6 +5,10 @@ import Foundation
 public enum MobileWorkspaceImport {
     static let maxEntries = 8_192
     static let maxFile = 64 * 1024 * 1024
+    // One specific, host-built static input is exempt from the ordinary
+    // per-file limit. The full project still counts against maxExpanded.
+    static let maxRustudioLibrary = 384 * 1024 * 1024
+    static let rustudioLibraryPath = "target/aarch64-apple-ios/release/librustudio_ios.a"
     static let maxExpanded = 512 * 1024 * 1024
     private static let maxZIP = 200 * 1024 * 1024
 
@@ -54,8 +58,11 @@ public enum MobileWorkspaceImport {
                 if values.isDirectory == true {
                     try fm.createDirectory(at: output, withIntermediateDirectories: true)
                 } else {
-                    guard let size = values.fileSize, size >= 0, size <= maxFile, size <= maxExpanded - bytes else {
-                        throw MobileProjectBuildError.invalid("Project exceeds 512 MiB total or the 64 MiB file limit at \(relative).")
+                    let limit = relative == rustudioLibraryPath ? maxRustudioLibrary : maxFile
+                    guard let size = values.fileSize, size >= 0, size <= limit, size <= maxExpanded - bytes else {
+                        throw MobileProjectBuildError.invalid(
+                            "Project exceeds 512 MiB total or the \(limit / 1_048_576) MiB file limit at \(relative)."
+                        )
                     }
                     bytes += size
                     try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -70,7 +77,7 @@ public enum MobileWorkspaceImport {
     public static func expandZIP(_ source: URL, to projects: URL) throws -> URL {
         let values = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= maxZIP else {
-            throw MobileProjectBuildError.invalid("Choose a ZIP archive no larger than 200 MiB.")
+            throw MobileProjectBuildError.invalid("Choose a ZIP no larger than 200 MiB, or extract it in Files and open its project folder.")
         }
         let bytes = try Data(contentsOf: source, options: [.mappedIfSafe])
         guard bytes.count == size else { throw MobileProjectBuildError.invalid("The ZIP changed while being read. Reopen it from Files.") }

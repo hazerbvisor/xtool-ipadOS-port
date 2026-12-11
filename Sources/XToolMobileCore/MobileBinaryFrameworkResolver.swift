@@ -385,6 +385,7 @@ enum MobileZIPExtractor {
         entries.reserveCapacity(entryCount)
         var cursor = centralOffset
         var expandedBytes = 0
+        var acceptedLargeRustudioLibrary = false
         for _ in 0..<entryCount {
             guard cursor + 46 <= centralOffset + centralSize, read32(bytes, cursor) == 0x02014b50 else {
                 throw MobileProjectBuildError.invalid("Corrupt ZIP central directory")
@@ -411,8 +412,25 @@ enum MobileZIPExtractor {
             }
             if importingWorkspace {
                 let size = Int(uncompressed)
-                guard size <= MobileWorkspaceImport.maxFile, size <= MobileWorkspaceImport.maxExpanded - expandedBytes else {
-                    throw MobileProjectBuildError.invalid("ZIP exceeds 512 MiB total or the 64 MiB file limit.")
+                guard size <= MobileWorkspaceImport.maxExpanded - expandedBytes else {
+                    throw MobileProjectBuildError.invalid("ZIP expands beyond the 512 MiB project limit.")
+                }
+                if size > MobileWorkspaceImport.maxFile {
+                    let relative = MobileWorkspaceImport.rustudioLibraryPath
+                    let type = (externalAttributes >> 16) & 0o170000
+                    guard !acceptedLargeRustudioLibrary, (type == 0 || type == 0o100000),
+                          name == relative || name == "Rustudio-XTool/" + relative else {
+                        throw MobileProjectBuildError.invalid("ZIP exceeds the 64 MiB file limit at \(name).")
+                    }
+                    guard size <= MobileWorkspaceImport.maxRustudioLibrary else {
+                        throw MobileProjectBuildError.invalid("The Rustudio static library exceeds 384 MiB.")
+                    }
+                    guard method == 0, compressed == uncompressed else {
+                        throw MobileProjectBuildError.invalid(
+                            "This Rustudio kit contains a large compressed library. Extract it in Files and open the Rustudio-XTool folder, or download a newly built kit."
+                        )
+                    }
+                    acceptedLargeRustudioLibrary = true
                 }
                 expandedBytes += size
             }
@@ -440,7 +458,7 @@ enum MobileZIPExtractor {
             let target: URL
         }
 
-        func decodedPayload(for entry: Entry) throws -> Data {
+        func payloadRange(for entry: Entry) throws -> Range<Int> {
             let local = entry.localHeaderOffset
             guard local + 30 <= bytes.count, read32(bytes, local) == 0x04034b50 else {
                 throw MobileProjectBuildError.invalid("Corrupt ZIP local header for \(entry.path)")
@@ -453,7 +471,11 @@ enum MobileZIPExtractor {
                 throw MobileProjectBuildError.invalid("Corrupt ZIP payload for \(entry.path)")
             }
 
-            let compressedData = Data(bytes[dataStart..<dataEnd])
+            return dataStart..<dataEnd
+        }
+
+        func decodedPayload(for entry: Entry) throws -> Data {
+            let compressedData = Data(bytes[try payloadRange(for: entry)])
             let decoded: Data
             switch entry.method {
             case 0:
@@ -470,6 +492,32 @@ enum MobileZIPExtractor {
                 throw MobileProjectBuildError.invalid("ZIP size or checksum mismatch for \(entry.path)")
             }
             return decoded
+        }
+
+        // Only workspace imports can reach this path, after the central
+        // directory has validated the one allowed large, uncompressed library.
+        // Write/check it a chunk at a time rather than allocate a second copy.
+        func writeLargeStoredPayload(for entry: Entry, to output: URL) throws {
+            let range = try payloadRange(for: entry)
+            guard range.count == entry.uncompressedSize,
+                  fm.createFile(atPath: output.path, contents: nil) else {
+                throw MobileProjectBuildError.invalid("Could not create \(entry.path).")
+            }
+            let handle = try FileHandle(forWritingTo: output)
+            defer { try? handle.close() }
+            var crc = UInt32.max
+            var start = range.lowerBound
+            while start < range.upperBound {
+                try Task.checkCancellation()
+                let end = min(start + 1_048_576, range.upperBound)
+                let chunk = Data(bytes[start..<end])
+                crc = updateChecksum(crc, with: chunk)
+                try handle.write(contentsOf: chunk)
+                start = end
+            }
+            guard ~crc == entry.crc32 else {
+                throw MobileProjectBuildError.invalid("ZIP checksum mismatch for \(entry.path)")
+            }
         }
 
         var deferredSymlinks: [DeferredSymlink] = []
@@ -537,9 +585,13 @@ enum MobileZIPExtractor {
                 continue
             }
 
-            let decoded = try decodedPayload(for: entry)
             try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try decoded.write(to: output, options: .atomic)
+            if importingWorkspace, entry.uncompressedSize > MobileWorkspaceImport.maxFile {
+                try writeLargeStoredPayload(for: entry, to: output)
+            } else {
+                let decoded = try decodedPayload(for: entry)
+                try decoded.write(to: output, options: .atomic)
+            }
 
             // Data.write creates regular files with the process default mode
             // (typically 0644), which strips executable bits from framework
@@ -599,8 +651,16 @@ enum MobileZIPExtractor {
     }
 
     private static func checksum(_ data: Data) -> UInt32 {
-        ~data.reduce(UInt32.max) { crc, byte in
-            (crc >> 8) ^ crcTable[Int((crc ^ UInt32(byte)) & 0xff)]
+        ~updateChecksum(UInt32.max, with: data)
+    }
+
+    private static func updateChecksum(_ initial: UInt32, with data: Data) -> UInt32 {
+        data.withUnsafeBytes { buffer in
+            var crc = initial
+            for byte in buffer {
+                crc = (crc >> 8) ^ crcTable[Int((crc ^ UInt32(byte)) & 0xff)]
+            }
+            return crc
         }
     }
 
