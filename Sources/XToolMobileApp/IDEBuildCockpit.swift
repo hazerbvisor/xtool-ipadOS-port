@@ -1,17 +1,19 @@
 import SwiftUI
 import XToolMobileCore
 
+typealias IDELocalBuildExport = IDEBuildAttempt<MobileProjectBuildOutput>.Export
+
 /// A narrow, data-only boundary around the build dock. The IDE shell still owns
 /// navigation and build jobs; this view never starts a process or changes a file.
 struct IDEBuildCockpit: View {
     let phase: String
-    let isBuilding: Bool
+    let attemptStatus: IDEBuildAttemptStatus
     let completedSteps: Int
     let totalSteps: Int
     let events: [MobileBuildEvent]
     let diagnostics: [MobileSourceDiagnostic]
     let output: String
-    let artifact: MobileProjectBuildOutput?
+    let buildExport: IDELocalBuildExport?
     let savedLog: MobileRecoveredBuildLog?
     let onOpenDiagnostic: (MobileSourceDiagnostic) -> Void
     let onOpenSavedLog: () -> Void
@@ -24,9 +26,12 @@ struct IDEBuildCockpit: View {
     }
     @XToolState private var pane: Pane = .timeline
 
-    private var visibleEvents: [MobileBuildEvent] { events.isEmpty && !isBuilding ? savedLog?.events ?? [] : events }
+    private var isBuilding: Bool { attemptStatus == .running }
+    private var visibleEvents: [MobileBuildEvent] {
+        events.isEmpty && attemptStatus == .idle ? savedLog?.events ?? [] : events
+    }
     private var visibleIssues: [MobileSourceDiagnostic] {
-        if !diagnostics.isEmpty || isBuilding || !events.isEmpty { return diagnostics }
+        if !diagnostics.isEmpty || attemptStatus != .idle || !events.isEmpty { return diagnostics }
         return savedLog?.diagnostics ?? []
     }
 
@@ -60,9 +65,11 @@ struct IDEBuildCockpit: View {
                         .font(.caption)
                         .foregroundStyle(IDETheme.muted)
                         .lineLimit(1)
+                } else if let unsuccessful = attemptStatus.unsuccessfulSummary {
+                    Text(unsuccessful).font(.caption).foregroundStyle(attemptStatus == .failed ? IDETheme.failure : IDETheme.warning)
                 } else if let latest = visibleEvents.last {
                     Text(latest.title).font(.caption).foregroundStyle(IDETheme.muted).lineLimit(1)
-                } else if let savedLog {
+                } else if attemptStatus == .idle, let savedLog {
                     Text(savedLog.summary).font(.caption).foregroundStyle(IDETheme.muted).lineLimit(1)
                 }
             }
@@ -118,7 +125,7 @@ struct IDEBuildCockpit: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if visibleEvents.isEmpty { empty("Build stages appear here when you start a build.") }
                     ForEach(visibleEvents.reversed()) { item in IDEBuildEventRow(event: item) }
-                    if !isBuilding, let artifact { IDEBuildArtifactCard(artifact: artifact).padding(.vertical, 10) }
+                    if !isBuilding, let buildExport { IDEBuildArtifactCard(buildExport: buildExport).padding(.vertical, 10) }
                 }
                 .padding(.horizontal, 14)
             }
@@ -283,7 +290,8 @@ struct IDEBuildDoctorCard: View {
 }
 
 struct IDEBuildArtifactCard: View {
-    let artifact: MobileProjectBuildOutput
+    let buildExport: IDELocalBuildExport
+    private var artifact: MobileProjectBuildOutput { buildExport.artifact }
     private var fileSize: String {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: artifact.receipt.size), countStyle: .file)
     }
@@ -298,10 +306,12 @@ struct IDEBuildArtifactCard: View {
                 .font(.caption2.monospaced()).foregroundStyle(IDETheme.muted).textSelection(.enabled)
             Text("arm64 iOS \(artifact.receipt.minimumOSVersion)+ · \(fileSize)")
                 .font(.caption).foregroundStyle(IDETheme.ink)
-            Text("Last successful build. IPA layout checked. Sign separately before installing.")
+            Text(buildExport.isPrevious ? "Previous successful build. This IPA is not from the latest attempt."
+                : "IPA layout checked. Sign separately before installing.")
                 .font(.caption).foregroundStyle(IDETheme.muted)
             ShareLink(item: artifact.ipaURL) {
-                Label("Save IPA to Files…", systemImage: "square.and.arrow.up")
+                Label(buildExport.isPrevious ? "Save Previous IPA to Files…" : "Save IPA to Files…",
+                    systemImage: "square.and.arrow.up")
             }
             .buttonStyle(IDEChromeButton(emphasis: .outlined))
         }

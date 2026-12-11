@@ -61,9 +61,56 @@ import Foundation
         let added = root.appendingPathComponent("NewOverload.swift")
         try "extension LeftWheel {}".write(to: added, atomically: true, encoding: .utf8)
         try check(!MobileSourceIndex.scan(root: root, drafts: [:]).compilerBacked, "new file can change resolution; snapshot must be disabled")
+        try checkEditorJumpPreservesDraft(in: root)
+        try checkBuildExportHistory()
         let shell = root.appendingPathComponent("xtool-simulator.sh")
         try MobileSimulatorHandoff.script.write(to: shell, atomically:true, encoding:.utf8)
         print("PASS: actual compiler-linked overloads, Unicode columns, cursor targets, stale drafts, content filtering, completion and safe SwiftUI preview")
+        print("PASS: off-navigator jump preserves dirty text; attempt status never labels an older IPA as the latest result")
+    }
+
+    private static func checkEditorJumpPreservesDraft(in root: URL) throws {
+        let file = root.appendingPathComponent("Wheel.hxx")
+        try "struct Wheel {};".write(to: file, atomically: true, encoding: .utf8)
+        try check(!IDEWorkspaceScanner.scan(root: root).contains { $0.name == "Wheel.hxx" }, "header is outside the navigator")
+        let hit = try require(MobileSourceIndex.scan(root: root, drafts: [:]).definitions(named: "Wheel").first, "symbol still finds the header")
+        var documents: [IDEDocument] = []
+        let id = try IDEDocument.open(root.appendingPathComponent(hit.path), in: &documents)
+        let draft = "struct Wheel { int radius; };"
+        documents[0].text = draft
+        documents[0].isDirty = true
+        // A jump using a canonical equivalent URL must reuse the open tab, not its saved bytes.
+        let alias = root.appendingPathComponent(".").appendingPathComponent(hit.path)
+        let reopened = try IDEDocument.open(alias, in: &documents)
+        try check(reopened == id && documents.count == 1 && documents[0].text == draft && documents[0].isDirty,
+            "symbol/diagnostic reopens the existing dirty header")
+        _ = try IDEDocument.open(file, in: &documents, refreshClean: true)
+        try check(documents[0].text == draft && documents[0].isDirty, "generation must not discard a draft either")
+        documents[0].isDirty = false
+        _ = try IDEDocument.open(file, in: &documents, refreshClean: true)
+        try check(documents[0].text == "struct Wheel {};" && !documents[0].isDirty, "explicit generation can refresh a clean tab")
+    }
+
+    private static func checkBuildExportHistory() throws {
+        var attempt = IDEBuildAttempt<String>()
+        try check(attempt.status == .idle && attempt.export == nil, "no result at launch")
+        attempt.start()
+        attempt.succeed(with: "first.ipa")
+        try check(attempt.export?.artifact == "first.ipa" && attempt.export?.isPrevious == false, "first verified result is current")
+        attempt.fail()
+        try check(attempt.status == .failed && attempt.export?.isPrevious == true, "a save/preflight failure cannot advertise the older IPA as ready")
+        attempt.start()
+        try check(attempt.status == .running && attempt.export?.isPrevious == true, "while rebuilding previous success is already historical")
+        attempt.cancel()
+        try check(attempt.status == .cancelled && attempt.export?.artifact == "first.ipa" && attempt.export?.isPrevious == true,
+            "cancellation retains only a labeled earlier export")
+        attempt.start()
+        attempt.invalidateExport()
+        try check(attempt.status == .running && attempt.export == nil, "selecting another target clears export without dropping the running attempt")
+        attempt.succeed(with: "next.ipa")
+        try check(attempt.export?.artifact == "next.ipa" && attempt.export?.isPrevious == false, "a fresh success replaces the older IPA")
+        attempt.invalidateExport()
+        try check(attempt.status == .idle && attempt.export == nil, "SDK or workspace changes clear the earlier result")
     }
     static func require<T>(_ val:T?, _ msg:String) throws -> T { guard let val else { throw Failure.failed(msg) }; return val }
 }

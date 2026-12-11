@@ -4,7 +4,7 @@ import XToolMobileCore
 struct IDERunPreview: View {
     let source: String
     let filename: String
-    let latestIPA: URL?
+    let buildExport: IDELocalBuildExport?
     @Environment(\.dismiss) private var dismiss
     @XToolState private var tab = 0
     @XToolState private var preview: MobileSourcePreview?
@@ -53,8 +53,15 @@ struct IDERunPreview: View {
     @ViewBuilder private var handoff: some View {
         Section("On your iPad") {
             Text("XTool builds an unsigned device IPA. Export it to your existing signing workflow, install the provisioned app, then launch it from the Home Screen. This button does not install or execute the IPA.")
-            if let latestIPA, FileManager.default.fileExists(atPath: latestIPA.path) {
-                ShareLink(item: latestIPA) { Label("Export unsigned IPA", systemImage: "square.and.arrow.up") }
+            if let buildExport, FileManager.default.fileExists(atPath: buildExport.artifact.ipaURL.path) {
+                if buildExport.isPrevious {
+                    Text("This IPA is from an earlier successful build, not the latest attempt.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                ShareLink(item: buildExport.artifact.ipaURL) {
+                    Label(buildExport.isPrevious ? "Export previous unsigned IPA" : "Export unsigned IPA",
+                        systemImage: "square.and.arrow.up")
+                }
             } else { Text("Build the project first to export a device IPA.").font(.footnote).foregroundStyle(.secondary) }
         }
         Section("On a Mac with Xcode") {

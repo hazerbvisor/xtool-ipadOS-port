@@ -67,10 +67,8 @@ private struct MobileIDEView: View {
     @XToolState private var isPreparingBundledRuntime = false
     @XToolState private var isCompilingHello = false
     @XToolState private var isRunningNativeProbe = false
-    @XToolState private var isBuildingProject = false
     @XToolState private var projectBuildProgress: MobileBuildProgress?
-    @XToolState private var latestIPA: URL?
-    @XToolState private var latestArtifact: MobileProjectBuildOutput?
+    @XToolState private var buildAttempt = IDEBuildAttempt<MobileProjectBuildOutput>()
     @XToolState private var buildEvents: [MobileBuildEvent] = []
     @XToolState private var diagnosticsRoot: URL?
     @XToolState private var doctorReport: MobileBuildDoctor.Report?
@@ -201,7 +199,7 @@ private struct MobileIDEView: View {
             }
         }
         .sheet(isPresented: $showingRunPreview) {
-            IDERunPreview(source: activeDocument?.text ?? "", filename: activeDocument?.title ?? "", latestIPA: latestIPA)
+            IDERunPreview(source: activeDocument?.text ?? "", filename: activeDocument?.title ?? "", buildExport: buildAttempt.export)
         }
         .sheet(isPresented: $showingHostArtifact, onDismiss: releaseHostArtifact) {
             if let hostArtifact { IDEHostResultSheet(bundle: hostArtifact) }
@@ -653,21 +651,26 @@ private struct MobileIDEView: View {
         if scanningBuildRoutes { return "Checking targets" }
         if project == nil { return engineReady ? "Compiler ready" : "Compiler setup" }
         if !engineReady { return "Compiler setup" }
-        if latestIPA != nil { return "IPA ready" }
+        if let unsuccessful = buildAttempt.status.unsuccessfulSummary { return unsuccessful }
+        if buildAttempt.export?.isPrevious == false { return "IPA ready" }
         return selectedRoute?.route.rawValue ?? "Build Check"
     }
 
     private var buildStatusSymbol: String {
         if isBuilding || scanningBuildRoutes { return "gearshape.2" }
         if !engineReady { return "exclamationmark.circle" }
-        if latestIPA != nil || selectedRoute?.permitsLocalBuild == true || project == nil { return "checkmark.circle" }
+        if buildAttempt.status == .failed { return "exclamationmark.circle" }
+        if buildAttempt.status == .cancelled { return "stop.circle" }
+        if buildAttempt.export?.isPrevious == false || selectedRoute?.permitsLocalBuild == true || project == nil { return "checkmark.circle" }
         return "info.circle"
     }
 
     private var buildStatusColor: Color {
         if isBuilding || scanningBuildRoutes { return IDETheme.accent }
         if !engineReady { return IDETheme.warning }
-        if latestIPA != nil || selectedRoute?.permitsLocalBuild == true || project == nil { return IDETheme.success }
+        if buildAttempt.status == .failed { return IDETheme.failure }
+        if buildAttempt.status == .cancelled { return IDETheme.warning }
+        if buildAttempt.export?.isPrevious == false || selectedRoute?.permitsLocalBuild == true || project == nil { return IDETheme.success }
         return IDETheme.muted
     }
 
@@ -1077,12 +1080,8 @@ private struct MobileIDEView: View {
         .buttonStyle(.borderedProminent)
         .disabled(project == nil || !nativePipelineReady || isBuilding || scanningBuildRoutes)
 
-        if let latestArtifact {
-            if isBuildingProject || buildEvents.last?.kind == .failure || buildEvents.last?.kind == .cancelled {
-                Text("Previous successful build")
-                    .font(.caption.weight(.semibold)).foregroundStyle(IDETheme.muted)
-            }
-            IDEBuildArtifactCard(artifact: latestArtifact)
+        if let export = buildAttempt.export {
+            IDEBuildArtifactCard(buildExport: export)
         }
         if previousBuildLog != nil {
             Button {
@@ -1167,9 +1166,9 @@ private struct MobileIDEView: View {
 
     private var consolePanel: some View {
         IDEBuildCockpit(
-            phase: buildPhase, isBuilding: isBuildingProject, completedSteps: completedSteps,
+            phase: buildPhase, attemptStatus: buildAttempt.status, completedSteps: completedSteps,
             totalSteps: totalSteps, events: buildEvents, diagnostics: diagnostics,
-            output: logLines.joined(separator: "\n"), artifact: latestArtifact,
+            output: logLines.joined(separator: "\n"), buildExport: buildAttempt.export,
             savedLog: previousBuildLog,
             onOpenDiagnostic: openDiagnostic,
             onOpenSavedLog: { if previousBuildLog != nil { showingPreviousBuildLog = true } },
@@ -1205,14 +1204,15 @@ private struct MobileIDEView: View {
                     .foregroundStyle(activeDocument.isDirty ? IDETheme.warning : IDETheme.muted)
                     .lineLimit(1)
             }
-            if latestIPA != nil {
+            if !isBuildingProject, let export = buildAttempt.export {
                 Button {
                     consoleVisible = true
                 } label: {
-                    IDEStatusText(title: "IPA Ready", symbol: "square.and.arrow.up", color: IDETheme.success)
+                    IDEStatusText(title: export.isPrevious ? "Previous IPA" : "IPA Ready",
+                        symbol: "square.and.arrow.up", color: export.isPrevious ? IDETheme.warning : IDETheme.success)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Open Build Export")
+                .accessibilityLabel(export.isPrevious ? "Open Previous Build Export" : "Open Build Export")
             }
         }
         .font(.caption)
@@ -1316,14 +1316,16 @@ private struct MobileIDEView: View {
         openLocation(url, line: diagnostic.line, column: diagnostic.column)
     }
     private func openLocation(_ url: URL, line: Int, column: Int = 1) {
-        guard let root = project?.root.resolvingSymlinksInPath(), url.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") else {
-            appendLog("This diagnostic refers to a file outside the editable project."); return
+        let path = IDEDocument.canonicalPath(of: url)
+        guard let root = project?.root, path.hasPrefix(IDEDocument.canonicalPath(of: root) + "/") else {
+            appendLog("This location refers to a file outside the editable project."); return
         }
-        if let entry = navigatorEntries.first(where: { $0.url.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) {
-            let pane: EditorPane = splitEditor && entry.id == secondDocumentID ? .secondary
-                : (entry.id == activeDocumentID ? .primary : focusedEditorPane)
-            openFile(entry, in: pane)
-        } else { openGeneratedFile(url) }
+        let entry = navigatorEntries.first { $0.url == url }
+            ?? navigatorEntries.first { IDEDocument.canonicalPath(of: $0.url) == path }
+        guard let id = openEditorFile(entry?.url ?? url, displayName: entry?.relativePath ?? url.lastPathComponent) else { return }
+        let pane: EditorPane = splitEditor && id == secondDocumentID ? .secondary
+            : (id == activeDocumentID ? .primary : focusedEditorPane)
+        assignDocument(id, to: pane)
         editorCommand = IDEEditorCommand(action: .jump(line, column))
     }
     private func saveAllDocuments() throws {
@@ -1472,6 +1474,8 @@ private struct MobileIDEView: View {
         isCompilingHello || isRunningNativeProbe || isBuildingProject || isPreparingBundledRuntime || isRunningFrameworkProbe
     }
 
+    private var isBuildingProject: Bool { buildAttempt.status == .running }
+
     private var engineReady: Bool {
         compilerEngine != nil && toolchain != nil
     }
@@ -1483,38 +1487,26 @@ private struct MobileIDEView: View {
     }
 
     private func openFile(_ entry: IDEFileEntry, in pane: EditorPane = .primary) {
-        editorCommand = nil
-        if documents.contains(where: { $0.id == entry.url }) {
-            assignDocument(entry.id, to: pane)
-            return
+        if let id = openEditorFile(entry.url, displayName: entry.relativePath) {
+            assignDocument(id, to: pane)
         }
+    }
 
+    private func openEditorFile(_ url: URL, displayName: String, refreshClean: Bool = false) -> URL? {
+        let countBeforeOpen = documents.count
         do {
-            let values = try entry.url.resourceValues(forKeys: [.fileSizeKey])
-            guard (values.fileSize ?? 0) <= 2_000_000 else { throw MobileProjectBuildError.invalid("Editor files are limited to 2 MB") }
-            let text = try String(contentsOf: entry.url, encoding: .utf8)
-            documents.append(IDEDocument(url: entry.url, text: text))
-            assignDocument(entry.id, to: pane)
-            appendLog("editor: opened \(entry.relativePath)")
+            let id = try IDEDocument.open(url, in: &documents, refreshClean: refreshClean)
+            if documents.count > countBeforeOpen { appendLog("editor: opened \(displayName)") }
+            return id
         } catch {
-            appendLog("editor: could not open \(entry.relativePath): \(error)")
+            appendLog("editor: could not open \(displayName): \(error.localizedDescription)")
+            return nil
         }
     }
 
     private func openGeneratedFile(_ url: URL) {
-        editorCommand = nil
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 2_000_000 else { return }
-        if let existingIndex = documents.firstIndex(where: { $0.id == url }) {
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
-                documents[existingIndex].text = text
-                documents[existingIndex].isDirty = false
-            }
-            assignDocument(url, to: .primary)
-            return
-        }
-        if let text = try? String(contentsOf: url, encoding: .utf8) {
-            documents.append(IDEDocument(url: url, text: text))
-            assignDocument(url, to: .primary)
+        if let id = openEditorFile(url, displayName: url.lastPathComponent, refreshClean: true) {
+            assignDocument(id, to: .primary)
         }
     }
 
@@ -1629,6 +1621,10 @@ private struct MobileIDEView: View {
     private func buildProjectIPA(cacheMode: MobileBuildCacheMode = .reuse) {
         guard !isBuilding, !scanningBuildRoutes, !githubClient.busy, let root = project?.root,
               let toolchain, let engine = compilerEngine else { return }
+        buildEvents = []
+        diagnosticsRoot = nil
+        diagnostics = []
+        consoleVisible = true
         do {
             // Save first so discovery never blocks a build based on an older
             // manifest or asks the builder to use a route that no longer exists.
@@ -1637,20 +1633,19 @@ private struct MobileIDEView: View {
                 appropriateFor: nil, create: true).appendingPathComponent("Builds")
             let progress = MobileBuildProgress()
             projectBuildProgress = progress
-            buildEvents = []
-            diagnosticsRoot = nil
-            diagnostics = []; buildPhase = "Checking build target"; completedSteps = 0; totalSteps = 1
-            isBuildingProject = true
-            consoleVisible = true
+            buildPhase = "Checking build target"; completedSteps = 0; totalSteps = 1
+            buildAttempt.start()
             overlayPane = nil
             Task {
-                defer {
-                    isBuildingProject = false
-                    projectBuildProgress = nil
-                }
+                defer { projectBuildProgress = nil }
                 let route = await scanBuildRoutes(for: root)
-                guard !progress.isCancelled else { appendLog("Build cancelled."); return }
+                guard !progress.isCancelled else {
+                    buildAttempt.cancel()
+                    appendLog("Build cancelled.")
+                    return
+                }
                 guard let route, route.permitsLocalBuild else {
+                    buildAttempt.fail()
                     appendLog("No local build target. Check the Build Check details or choose another target.")
                     return
                 }
@@ -1676,16 +1671,20 @@ private struct MobileIDEView: View {
                 buildEvents = progress.events
                 do {
                     let result = try await worker.value
-                    latestArtifact = result
-                    latestIPA = result.ipaURL
+                    buildAttempt.succeed(with: result)
                     appendLog("Ready to export: \(result.ipaURL.lastPathComponent)")
                 } catch is CancellationError {
+                    buildAttempt.cancel()
                     appendLog("Build cancelled.")
-                } catch { appendLog("Project build failed: \(error)") }
+                } catch {
+                    buildAttempt.fail()
+                    appendLog("Project build failed: \(error)")
+                }
                 recoverPreviousBuildLog(automaticallyPresent: false)
             }
         } catch {
             // The save can fail after some tabs have already been written.
+            buildAttempt.fail()
             checkBuildRoutes(for: root)
             appendLog("Cannot build project: \(error)")
         }
@@ -1856,8 +1855,7 @@ private struct MobileIDEView: View {
     }
 
     private func invalidateLatestBuild() {
-        latestIPA = nil
-        latestArtifact = nil
+        buildAttempt.invalidateExport()
     }
 
     private func refreshProjectSDK() {

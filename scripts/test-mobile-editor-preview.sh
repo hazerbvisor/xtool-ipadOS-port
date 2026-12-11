@@ -11,7 +11,8 @@ printf '%s\n' 'struct OutsideFile {}' > "$work/Outside.swift"; ln -s "$work/Outs
 (cd "$src"; "$swiftc" -module-name Wheel -index-store-path "$src/store" -c "$src/Types.swift" "$src/Action.swift")
 export PATH="$(dirname "$swiftc"):$PATH"
 python3 "$repo/scripts/export-mobile-symbol-index.py" --root "$src" --store "$src/store"
-"$swiftc" -swift-version 6 -o "$work/checks" "$repo"/Sources/XToolMobileCore/{MobileEditorCompletion,MobileSourceIndex,MobileSourcePreview,MobileSimulatorHandoff}.swift "$repo/Tests/MobileProjectTests/EditorPreviewChecks.swift"
+"$swiftc" -swift-version 6 -o "$work/checks" "$repo"/Sources/XToolMobileCore/{MobileEditorCompletion,MobileSourceIndex,MobileSourcePreview,MobileSimulatorHandoff}.swift \
+  "$repo/Sources/XToolMobileApp/IDEWorkspaceModels.swift" "$repo/Tests/MobileProjectTests/EditorPreviewChecks.swift"
 "$work/checks" "$src"
 bash -n "$src/xtool-simulator.sh"
 python3 "$repo/Tests/MobileProjectTests/simulator_handoff_fixture.py" "$src/xtool-simulator.sh"

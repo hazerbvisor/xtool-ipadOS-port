@@ -246,26 +246,6 @@ final class EditorContainerView: UIView {
     }
 }
 
-enum IDELanguage: String, Sendable {
-    case swift
-    case c
-    case cpp
-    case objectiveC
-    case objectiveCpp
-    case plainText
-
-    static func infer(from fileName: String) -> IDELanguage {
-        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
-        case "swift": return .swift
-        case "c", "h": return .c
-        case "cc", "cpp", "cxx", "hpp", "hh": return .cpp
-        case "m": return .objectiveC
-        case "mm": return .objectiveCpp
-        default: return .plainText
-        }
-    }
-}
-
 private enum IDESyntaxHighlighter {
     static func highlight(_ source: String, language: IDELanguage, baseFont: UIFont) -> NSAttributedString {
         let result = NSMutableAttributedString(
