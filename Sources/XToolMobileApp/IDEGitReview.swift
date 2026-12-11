@@ -50,6 +50,12 @@ struct IDEGitReviewView: View {
         return name.isEmpty ? (client.draftCommit?.branch ?? "") : name
     }
 
+    private var unselectedAppIcons: Set<String> {
+        let referenced = Set(chosen.flatMap { client.reviewedIconsByManifest[$0] ?? [] })
+        let reviewable = Set(client.reviewedChanges.filter { $0.kind != .deleted }.map(\.path))
+        return referenced.intersection(reviewable).subtracting(chosen)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -107,6 +113,11 @@ struct IDEGitReviewView: View {
                 if client.reviewedChanges.isEmpty {
                     Text("No reviewable changes in this snapshot.").foregroundStyle(.secondary)
                 }
+                let icons = unselectedAppIcons
+                if !icons.isEmpty {
+                    Button("Select \(icons.count) app icon files") { chosen.formUnion(icons) }
+                        .disabled(client.busy)
+                }
                 ForEach(client.reviewedChanges) { change in
                     HStack(spacing: 10) {
                         Button {
@@ -128,7 +139,7 @@ struct IDEGitReviewView: View {
                     .disabled(client.busy)
                 }
             } header: { Text("Review files") } footer: {
-                Text("New source files and deletions start unchecked. Sparse checkouts only review already downloaded files. Secret-like and bulky generated files are not suggested.")
+                Text("New files and deletions start unchecked. Sparse checkouts review downloaded files and app icons referenced by mobile manifests. Secret-like and bulky generated files are not suggested.")
             }
 
             Section("Prepare commit locally") {

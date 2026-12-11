@@ -79,6 +79,7 @@ final class IDEGitHubClient: ObservableObject {
     @Published private(set) var candidates: [MobileGitHubSnapshot.Candidate] = []
     @Published private(set) var browsedBranches: [String] = []
     @Published private(set) var reviewedChanges: [IDEGitChange] = []
+    @Published private(set) var reviewedIconsByManifest: [String: [String]] = [:]
     @Published private(set) var displayedDiff: IDEGitDiff?
     @Published private(set) var draftCommit: IDEGitDraft?
     @Published private(set) var isPublishingRef = false
@@ -456,9 +457,14 @@ final class IDEGitHubClient: ObservableObject {
         repositoryPreview = ""
         runOperation("Finding build targets without downloading sources…") {
             let tree = try await self.repositoryTree(repository, branch: branch)
+            let entries = tree.entries
+            let worker = Task.detached(priority: .userInitiated) { MobileGitHubSnapshot.candidates(in: entries) }
+            let targets = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
             try Task.checkCancellation()
             self.preview = tree
-            self.candidates = MobileGitHubSnapshot.candidates(in: tree.entries)
+            self.candidates = targets
             let hasCI = tree.entries.contains { $0.path.hasPrefix(".github/workflows/") || $0.path == "codemagic.yaml" }
             self.repositoryPreview = "\(tree.repository) · \(tree.branch) · \(tree.entries.count.formatted()) entries" +
                 (hasCI ? "\nHost build configuration found." : "")
@@ -691,6 +697,7 @@ final class IDEGitHubClient: ObservableObject {
     func reviewChanges(in root: URL) throws {
         guard !busy, let checkout = Self.checkout(in: root) else { return }
         reviewedChanges = []
+        reviewedIconsByManifest = [:]
         displayedDiff = nil
         lastError = ""
         draftCommit = try Self.readDraft(in: root)
@@ -703,17 +710,21 @@ final class IDEGitHubClient: ObservableObject {
             let result = try await withTaskCancellationHandler {
                 try await worker.value
             } onCancel: { worker.cancel() }
+            self.reviewedIconsByManifest = result.iconsByManifest
             self.reviewedChanges = result.changes
             self.status = result.status
         }
     }
 
     private nonisolated static func collectChanges(in path: URL, checkout: Checkout) throws
-        -> (changes: [IDEGitChange], status: String) {
+        -> (changes: [IDEGitChange], status: String, iconsByManifest: [String: [String]]) {
         let root = path.resolvingSymlinksInPath().standardizedFileURL
         let fm = FileManager.default
         var changes: [IDEGitChange] = []
         var omitted = 0
+        var manifestPaths = Set(checkout.files.keys.filter(Self.isMobileManifest))
+        manifestPaths.insert(MobileAppManifest.filename)
+        let known = Set(checkout.files.keys.map { $0.precomposedStringWithCanonicalMapping.lowercased() })
         for (path, baseline) in checkout.files.sorted(by: { $0.key < $1.key }) {
             try Task.checkCancellation()
             guard !Self.excludedFromReview(path) else { continue }
@@ -731,7 +742,6 @@ final class IDEGitHubClient: ObservableObject {
 
         if checkout.scope?.manifestOnly != true {
             let flags: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-            let known = Set(checkout.files.keys.map { $0.precomposedStringWithCanonicalMapping.lowercased() })
             if let walker = fm.enumerator(at: root, includingPropertiesForKeys: Array(flags), options: [.skipsHiddenFiles]) {
                 var inspected = 0
                 for case let file as URL in walker {
@@ -748,14 +758,47 @@ final class IDEGitHubClient: ObservableObject {
                           let current = try Self.readReviewFile(path, in: root) else { continue }
                     changes.append(.init(path: path, kind: .added, old: nil, hash: Self.hash(current.data),
                                          mode: current.mode, bytes: current.data.count))
+                    if Self.isMobileManifest(path) { manifestPaths.insert(path) }
                 }
             }
         }
-        let sorted = Array(changes.sorted { $0.path < $1.path }.prefix(200))
+
+        // Target Settings writes PNGs outside the normal source-file list. In
+        // both full and sparse snapshots, offer only the renditions that the
+        // manifest explicitly references; don't suggest arbitrary binary files.
+        var iconsByManifest: [String: [String]] = [:]
+        for manifestPath in manifestPaths.sorted() where !Self.excludedFromReview(manifestPath) {
+            try Task.checkCancellation()
+            guard let manifest = try? Self.readReviewFile(manifestPath, in: root),
+                  let paths = try? MobileProjectIcon.declaredPaths(in: manifest.data, relativeTo: manifestPath),
+                  !paths.isEmpty else { continue }
+            iconsByManifest[manifestPath] = paths
+        }
+        let iconPaths = Set(iconsByManifest.values.flatMap { $0 })
+        var seen = known
+        for path in iconPaths.sorted() where !Self.excludedFromReview(path) {
+            try Task.checkCancellation()
+            let folded = path.precomposedStringWithCanonicalMapping.lowercased()
+            guard seen.insert(folded).inserted,
+                  let current = try? Self.readReviewFile(path, in: root) else { continue }
+            changes.append(.init(path: path, kind: .added, old: nil, hash: Self.hash(current.data),
+                                 mode: current.mode, bytes: current.data.count))
+        }
+
+        // Keep referenced icons and their manifests visible within the review limit.
+        let priority = iconPaths.union(iconsByManifest.keys)
+        let sorted = Array(changes.sorted {
+            let lhs = priority.contains($0.path), rhs = priority.contains($1.path)
+            return lhs == rhs ? $0.path < $1.path : lhs
+        }.prefix(200))
         let status = changes.count > 200 || omitted > 0
             ? "Showing up to 200 reviewable changes. Large, unsupported, or additional files are left untouched."
             : "\(changes.count) local changes. Nothing sent."
-        return (sorted, status)
+        return (sorted, status, iconsByManifest)
+    }
+
+    private nonisolated static func isMobileManifest(_ path: String) -> Bool {
+        path == MobileAppManifest.filename || path.hasSuffix("/" + MobileAppManifest.filename)
     }
 
     private nonisolated static func excludedFromReview(_ path: String) -> Bool {
@@ -851,11 +894,26 @@ final class IDEGitHubClient: ObservableObject {
             }
             return IDEGitDraft.File(change: item, contents: current?.data)
         }
+        try Self.validateStagedAppIcons(files, tracked: Set(checkout.files.keys))
         let draft = IDEGitDraft(id: UUID(), repository: checkout.repository, branch: checkout.branch, base: checkout.commit,
                              message: message, files: files)
         try Self.save(draft, file: "git-draft.json", in: root)
         draftCommit = draft
         status = "Commit prepared locally. Nothing sent to GitHub."
+    }
+
+    private nonisolated static func validateStagedAppIcons(_ files: [IDEGitDraft.File], tracked: Set<String>) throws {
+        var present = tracked
+        var manifests: [String: Data] = [:]
+        for file in files {
+            if let data = file.contents {
+                present.insert(file.change.path)
+                if Self.isMobileManifest(file.change.path) { manifests[file.change.path] = data }
+            } else {
+                present.remove(file.change.path)
+            }
+        }
+        try MobileGitReview.validateStagedAppIcons(manifests: manifests, presentPaths: present)
     }
 
     func discardDraft(in root: URL) throws {
@@ -929,6 +987,11 @@ final class IDEGitHubClient: ObservableObject {
                 }
             }
 
+            // Recheck before creating remote objects, including any persisted
+            // draft prepared by an older version of XTool.
+            let tracked = Set(snapshot.entries.lazy.filter(\.isRegular).compactMap { scope.checkoutPath($0.path) })
+            try Self.validateStagedAppIcons(draft.files, tracked: tracked)
+
             var updates: [[String: Any]] = []
             var next = checkout.files
             for (index, file) in draft.files.enumerated() {
@@ -989,6 +1052,7 @@ final class IDEGitHubClient: ObservableObject {
             }
 
             self.reviewedChanges = []
+            self.reviewedIconsByManifest = [:]
             self.draftCommit = nil
             let pushed = Checkout(repository: checkout.repository, branch: destination, commit: commitID, files: next, scope: scope)
             do {
@@ -1049,6 +1113,8 @@ struct IDEGitHubView: View {
     @XToolState private var error = ""
     @XToolState private var inspectedInput: String?
     @XToolState private var branchesInput: String?
+    @XToolState private var targetSearch = ""
+    @XToolState private var visibleTargets = 32
     @XToolState private var showingSourceControl = false
 
     private var inspectionMatches: Bool { inspectedInput == repository + "\0" + branch }
@@ -1154,6 +1220,8 @@ struct IDEGitHubView: View {
             }
             Button {
                 inspectedInput = repository + "\0" + branch
+                targetSearch = ""
+                visibleTargets = 32
                 client.inspect(repository: repository, branch: branch)
             } label: {
                 Label("Find build targets", systemImage: "doc.text.magnifyingglass")
@@ -1169,15 +1237,7 @@ struct IDEGitHubView: View {
         .disabled(client.busy)
 
         if inspectionMatches && !client.repositoryPreview.isEmpty {
-            Section {
-                Text(client.repositoryPreview)
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                ForEach(client.candidates) { candidate in
-                    candidateRow(candidate)
-                }
-            } header: { Text("Project folders") } footer: {
-                Text("A filename hint is not a build result. Build Check validates the imported project and explains what to do next.")
-            }
+            targetResults
         }
 
         if let root = projectRoot, let checkout = IDEGitHubClient.checkout(in: root) {
@@ -1204,6 +1264,39 @@ struct IDEGitHubView: View {
                 Text("Opening a different branch makes a separate local copy. Pull stops if it would overwrite a local edit.")
             }
             .disabled(client.busy)
+        }
+    }
+
+    private var targetResults: some View {
+        let query = targetSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = client.candidates.filter { candidate in
+            candidate.directory != "." && (query.isEmpty || candidate.directory.localizedCaseInsensitiveContains(query))
+        }
+        return Section {
+            Text(client.repositoryPreview)
+                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if client.candidates.count > 1 {
+                TextField("Search project folders", text: $targetSearch)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onChange(of: targetSearch) { _ in visibleTargets = 32 }
+            }
+            if query.isEmpty, let root = client.candidates.first(where: { $0.directory == "." }) {
+                candidateRow(root)
+            }
+            ForEach(Array(matches.prefix(visibleTargets))) { candidate in
+                candidateRow(candidate)
+            }
+            if matches.count > visibleTargets {
+                Button("Show \(min(32, matches.count - visibleTargets)) more (\(matches.count) total)") {
+                    visibleTargets += 32
+                }
+                .disabled(client.busy)
+            } else if !query.isEmpty && matches.isEmpty {
+                Text("No project folders match.").foregroundStyle(.secondary)
+            }
+        } header: { Text("Project folders") } footer: {
+            Text("A filename hint is not a build result. Build Check validates the imported project and explains what to do next.")
         }
     }
 

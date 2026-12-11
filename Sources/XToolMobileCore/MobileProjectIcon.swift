@@ -6,12 +6,13 @@ import ImageIO
 
 /// Loose PNG home-screen icons supported by unsigned device IPAs. This is not
 /// actool: we do not compile xcassets or claim App Store icon validation.
-enum MobileProjectIcon {
+public enum MobileProjectIcon {
     struct Rendition: Sendable {
         let base: String
         let scale: Int
         let pixels: Int
         var filename: String { base + (scale == 1 ? "" : "@\(scale)x") + ".png" }
+        func path(in directory: String) -> String { directory + "/" + filename }
     }
 
     // The point-based names are shared between devices; all pixel variants
@@ -25,6 +26,23 @@ enum MobileProjectIcon {
         ("83p5", [(2, 167)])
     ].flatMap { (label: String, sizes: [(Int, Int)]) in
         sizes.map { Rendition(base: "XToolMobileIcon" + label, scale: $0.0, pixels: $0.1) }
+    }
+
+    /// The precise prepared PNG inputs, relative to the checkout even for a
+    /// nested manifest. Do not include unrelated files from the icon folder.
+    public static func declaredPaths(
+        in manifestData: Data, relativeTo manifestPath: String = MobileAppManifest.filename
+    ) throws -> [String] {
+        let manifest = try JSONDecoder().decode(MobileAppManifest.self, from: manifestData)
+        return declaredPaths(in: manifest, relativeTo: manifestPath)
+    }
+
+    static func declaredPaths(
+        in manifest: MobileAppManifest, relativeTo manifestPath: String = MobileAppManifest.filename
+    ) -> [String] {
+        guard let directory = manifest.projectSettings?.iconDirectory else { return [] }
+        let prefix = manifestPath.lastIndex(of: "/").map { String(manifestPath[...$0]) } ?? ""
+        return renditions.map { prefix + $0.path(in: directory) }
     }
 
     static func applyMetadata(to plist: inout [String: Any]) {
@@ -78,7 +96,7 @@ enum MobileProjectIcon {
     static func files(in directory: String, root: URL) throws -> [MobileIPAFile] {
         guard !directory.isEmpty else { throw MobileProjectBuildError.invalid("The icon folder is empty.") }
         return try renditions.map { size in
-            let url = try MobileProjectPaths.input(directory + "/" + size.filename, root: root)
+            let url = try MobileProjectPaths.input(size.path(in: directory), root: root)
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
             let limit = 2 * 1024 * 1024

@@ -46,11 +46,13 @@ public enum MobileGitHubSnapshot {
             return directory + "/" + checkoutPath
         }
 
-        private static func validPath(_ path: String) -> Bool {
-            !path.isEmpty && !path.contains("\\") && !path.contains("\0") &&
-                path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
-                    !$0.isEmpty && $0 != "." && $0 != ".."
-                }
+        private static func validPath(_ path: String) -> Bool { validComponents(path) != nil }
+
+        fileprivate static func validComponents(_ path: String) -> [Substring]? {
+            guard !path.isEmpty, !path.contains("\\"), !path.contains("\0") else { return nil }
+            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+            return parts
         }
     }
 
@@ -94,11 +96,25 @@ public enum MobileGitHubSnapshot {
         }
     }
 
+    private struct CandidateStats {
+        var fileCount = 0
+        var bytes = 0
+        var oversized = 0
+        var hasSpecialFiles = false
+
+        mutating func include(_ item: Blob) {
+            fileCount += 1
+            if !item.isRegular || item.size < 0 { hasSpecialFiles = true }
+            else if item.size > maximumBlob { oversized += 1 }
+            else { bytes = min(maximumBytes + 1, bytes + item.size) }
+        }
+    }
+
     public static func candidates(in tree: [Blob]) -> [Candidate] {
         var kinds: [String: Candidate.Kind] = [".": .repository]
         for blob in tree where blob.isRegular && MobileBuildCheck.isBuildMarkerPath(blob.path) {
-            var parts = blob.path.split(separator: "/").map(String.init)
-            let marker = parts.removeLast()
+            guard var parts = Scope.validComponents(blob.path) else { continue }
+            let marker = String(parts.removeLast())
             let kind: Candidate.Kind
             switch marker {
             case MobileAppManifest.filename: kind = .mobile
@@ -112,21 +128,25 @@ public enum MobileGitHubSnapshot {
             if kind.rank < (kinds[path]?.rank ?? Int.max) { kinds[path] = kind }
         }
 
-        let sorted = kinds.sorted { lhs, rhs in
-            lhs.value.rank == rhs.value.rank ? lhs.key < rhs.key : lhs.value.rank < rhs.value.rank
-        }
-        var selected = Array(sorted.prefix(32))
-        if !selected.contains(where: { $0.key == "." }), let kind = kinds["."] { selected.append((".", kind)) }
-        return selected.map { path, kind in
-            let scope = Scope(directory: path)
-            let subset = tree.filter { scope.checkoutPath($0.path) != nil }
-            var oversized = 0, bytes = 0
-            for item in subset where item.isRegular {
-                if item.size > maximumBlob { oversized += 1 }
-                else if item.size >= 0 { bytes = min(maximumBytes + 1, bytes + item.size) }
+        // Aggregate each blob into its recognized ancestor folders once, so the
+        // full discoverable list is searchable without rescanning per candidate.
+        let depth = kinds.keys.lazy.filter { $0 != "." }.map { $0.split(separator: "/").count }.max() ?? 0
+        var summaries: [String: CandidateStats] = [:]
+        for item in tree {
+            guard let parts = Scope.validComponents(item.path) else { continue }
+            summaries[".", default: CandidateStats()].include(item)
+            var ancestor = ""
+            for part in parts.dropLast().prefix(depth) {
+                ancestor += (ancestor.isEmpty ? "" : "/") + part
+                if kinds[ancestor] != nil { summaries[ancestor, default: CandidateStats()].include(item) }
             }
-            return Candidate(directory: path, kind: kind, fileCount: subset.count, importBytes: bytes,
-                             oversized: oversized, hasSpecialFiles: subset.contains { !$0.isRegular || $0.size < 0 })
+        }
+        return kinds.sorted { lhs, rhs in
+            lhs.value.rank == rhs.value.rank ? lhs.key < rhs.key : lhs.value.rank < rhs.value.rank
+        }.map { path, kind in
+            let summary = summaries[path] ?? CandidateStats()
+            return Candidate(directory: path, kind: kind, fileCount: summary.fileCount, importBytes: summary.bytes,
+                             oversized: summary.oversized, hasSpecialFiles: summary.hasSpecialFiles)
         }
     }
 
@@ -193,6 +213,13 @@ public enum MobileGitHubSnapshot {
                 throw MobileProjectBuildError.invalid("The manifest input \(path) is not tracked in this project folder.")
             }
             matched.formUnion(inputs)
+        }
+        for path in MobileProjectIcon.declaredPaths(in: manifest) {
+            guard let remote = scope.repositoryPath(path),
+                  let icon = tree.first(where: { $0.path == remote && $0.isRegular }) else {
+                throw MobileProjectBuildError.invalid("Required app icon is not tracked in this project folder: \(path)")
+            }
+            matched.insert(icon)
         }
         return matched.sorted { $0.path < $1.path }
     }

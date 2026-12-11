@@ -37,6 +37,24 @@ public enum MobileGitReview {
         return result
     }
 
+    /// The proposed Git tree must include all of the icon files required by a
+    /// staged mobile manifest, not just files that happen to exist on disk.
+    public static func validateStagedAppIcons(
+        manifests: [String: Data], presentPaths: Set<String>
+    ) throws {
+        for (path, data) in manifests.sorted(by: { $0.key < $1.key }) {
+            // Git may also carry work-in-progress non-buildable JSON. Validate
+            // icon dependencies whenever its mobile icon settings can be read.
+            guard let icons = try? MobileProjectIcon.declaredPaths(in: data, relativeTo: path) else { continue }
+            let missing = icons.filter { !presentPaths.contains($0) }
+            if let first = missing.first {
+                throw MobileProjectBuildError.invalid(
+                    "\(path) needs its app icon files in this commit. Include them in Source Control (\(missing.count) missing, including \(first))."
+                )
+            }
+        }
+    }
+
     public static func validateBranch(_ branch: String) throws {
         guard !branch.isEmpty, branch.utf8.count <= 128, !branch.hasPrefix("-"), branch != "HEAD",
               !branch.contains(".."), !branch.contains("@{"),

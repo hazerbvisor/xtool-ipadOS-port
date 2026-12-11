@@ -43,6 +43,22 @@ enum WorkspaceImportChecks {
         try check(expandedSource == swift && expanded.lastPathComponent == "DemoArchive", "stored ZIP unwrapped into managed workspace")
         try check(fm.fileExists(atPath: archive.path), "ZIP left unchanged")
 
+        let sharedRootArchive = root.appendingPathComponent("SharedRoot.zip")
+        let gitignore = Data("*.tmp\n".utf8)
+        let workflow = Data("name: Example\n".utf8)
+        try storedZIP([
+            (".gitignore", gitignore),
+            (".github/workflows/example.yml", workflow),
+            ("App/xtool-mobile.json", manifest),
+            ("App/Sources/App.swift", swift),
+        ]).write(to: sharedRootArchive)
+        let sharedRoot = try MobileWorkspaceImport.expandZIP(sharedRootArchive, to: projects)
+        let importedGitignore = try Data(contentsOf: sharedRoot.appendingPathComponent(".gitignore"))
+        let importedWorkflow = try Data(contentsOf: sharedRoot.appendingPathComponent(".github/workflows/example.yml"))
+        let nestedSource = try Data(contentsOf: sharedRoot.appendingPathComponent("App/Sources/App.swift"))
+        try check(importedGitignore == gitignore && importedWorkflow == workflow && nestedSource == swift,
+                  "a hidden root sibling prevents unwrapping and survives workspace import")
+
         let suite = "XToolWorkspaceImportTests-" + UUID().uuidString
         guard let defaults = UserDefaults(suiteName: suite) else {
             throw MobileProjectBuildError.invalid("Cannot create isolated preferences.")
@@ -83,6 +99,38 @@ enum WorkspaceImportChecks {
         let whole = try? Tree.selectedFiles(in: tree, scope: .init())
         try check(whole == nil, "oversized full checkout remains disabled")
 
+        let manyTree = unrelated + (0..<50).map { file("Apps/Target\($0)/Package.swift") } + [
+            file("Apps/Target49/Nested/Package.swift"), file("Apps/Target49/Nested/Notes.md"),
+            .init(path: "Apps/Target49/Large.bin", sha: "large", mode: "100644", size: Tree.maximumBlob + 1)
+        ]
+        let many = Tree.candidates(in: manyTree)
+        try check(many.count == 52 && many.contains { $0.directory == "." && !$0.permitsFolder },
+                  "all 51 recognizable targets remain available even when root cannot be imported")
+        let lateTarget = many.first(where: { $0.directory == "Apps/Target49" })
+        try check(lateTarget?.fileCount == 4 && lateTarget?.importBytes == 192 && lateTarget?.oversized == 1,
+                  "later targets preserve correct descendant counts and oversized hints")
+
+        var iconManifestObject = try JSONSerialization.jsonObject(with: manifest) as? [String: Any] ?? [:]
+        iconManifestObject["projectSettings"] = ["iconDirectory": "AppIcons"]
+        let iconManifest = try JSONSerialization.data(withJSONObject: iconManifestObject)
+        let iconPaths = try MobileProjectIcon.declaredPaths(in: iconManifest, relativeTo: "apps/ios.v2/xtool-mobile.json")
+        try check(iconPaths.count == 14 && iconPaths.allSatisfy { $0.hasPrefix("apps/ios.v2/AppIcons/") },
+                  "manifest icon inputs are relative to a nested target")
+        let iconTree = tree + iconPaths.map(file) + [file("apps/ios.v2/AppIcons/NotUsed.png")]
+        let iconInputs = try Tree.selectedFiles(in: iconTree, scope: sparse, manifest: iconManifest)
+        try check(Set(iconInputs.map(\.path)) == Set(inputs.map(\.path) + iconPaths),
+                  "sparse checkout includes exactly the required app icon PNGs")
+        let incompleteTree = iconTree.filter { $0.path != iconPaths[0] }
+        let missingIcon = try? Tree.selectedFiles(in: incompleteTree, scope: sparse, manifest: iconManifest)
+        try check(missingIcon == nil, "sparse checkout explains a missing icon before creating a broken copy")
+
+        let stagedManifest = ["apps/ios.v2/xtool-mobile.json": iconManifest]
+        let incompleteStage: Void? = try? MobileGitReview.validateStagedAppIcons(
+            manifests: stagedManifest, presentPaths: Set(iconPaths.dropFirst())
+        )
+        try check(incompleteStage == nil, "cannot stage a manifest without all required app icons")
+        try MobileGitReview.validateStagedAppIcons(manifests: stagedManifest, presentPaths: Set(iconPaths))
+
         let diff = MobileGitReview.diff(before: "First\nOld\nLast", after: "First\nNew\nLast")
         try check(diff?.map(\.prefix) == [" ", "-", "+", " "] && diff?.map(\.text) == ["First", "Old", "New", "Last"],
                   "text diff identifies actual additions and deletions")
@@ -94,7 +142,7 @@ enum WorkspaceImportChecks {
         try check(stale == nil && protected == nil, "stale and default branch pushes stop before network mutation")
         try MobileGitReview.validatePush(baseCommit: "previous", branchHead: "previous", isDefaultBranch: true,
                                          isProtected: false, creatingBranch: true)
-        print("PASS: folder and ZIP copies, persisted target and SDK, 3,068-file target discovery, sparse inputs, diff, push safeguards")
+        print("PASS: folder and ZIP copies including hidden siblings, persisted target and SDK, paged target discovery, sparse app icons, diff and push safeguards")
     }
 
     // Generate an ordinary stored ZIP for a portable fixture. Deflate is tested

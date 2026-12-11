@@ -76,8 +76,10 @@ public enum MobileWorkspaceImport {
         guard bytes.count == size else { throw MobileProjectBuildError.invalid("The ZIP changed while being read. Reopen it from Files.") }
         return try publish(in: projects, name: source.deletingPathExtension().lastPathComponent) { stage in
             try MobileZIPExtractor.extract(bytes, to: stage, importingWorkspace: true)
+            // The extractor already filters archive metadata. A hidden sibling
+            // such as .gitignore is project data, so it must prevent unwrapping.
             let children = try FileManager.default.contentsOfDirectory(
-                at: stage, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+                at: stage, includingPropertiesForKeys: [.isDirectoryKey]
             )
             if children.count == 1, let child = children.first, try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
                !["xcworkspace", "xcodeproj"].contains(child.pathExtension.lowercased()) {
