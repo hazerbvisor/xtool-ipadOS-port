@@ -67,8 +67,15 @@ supported project, build the app on a Mac with its catalogs and copy the
 resulting combined `Assets.car` to `XToolPrepared/Assets.car` inside
 the project. You can also put its partial asset `Info.plist` output at
 `XToolPrepared/AssetInfo.plist` to merge metadata such as icon names.
-Re-export after changing catalogs. XTool packages these prepared files; it does
-not compile or validate CoreUI assets, or infer the contents of a source catalog.
+For typed assets such as `Image(.brandMark)`, also copy the same iOS target and
+configuration’s Xcode-generated Swift file from DerivedData (search for
+`GeneratedAssetSymbols.swift`) to `XToolPrepared/GeneratedAssetSymbols.swift`.
+Xcode enables symbol generation by default, so XTool requires this file unless
+the project explicitly sets **Generate Asset Symbols** to `NO`. Only disable
+it when the source does not use generated symbols. If you cannot export the
+right file, build the app on a Mac instead. Refresh all prepared files after
+changing catalogs. XTool does not run the asset compiler or validate CoreUI
+asset contents.
 
 ## Recovering a build after XTool closes
 

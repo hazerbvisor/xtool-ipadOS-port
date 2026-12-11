@@ -41,6 +41,31 @@ enum BuildRoadmapChecks {
         try verify(missingSources.status == .needsSetup && missingSources.findings.contains { $0.detail.contains("Missing.swift") },
                    "missing input path diagnosed before compiler jobs")
 
+        // Doctor must use the same selected SDK as the builder, not report
+        // the healthy default when this target's specific SDK is missing.
+        let pinnedSDK = sdk.deletingLastPathComponent().appendingPathComponent("iPhoneOS27.2.sdk")
+        try fm.createDirectory(at: pinnedSDK.appendingPathComponent("System/Library/Frameworks"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: pinnedSDK.appendingPathComponent("usr/lib"), withIntermediateDirectories: true)
+        try write(#"{"Version":"27.2"}"#, to: pinnedSDK.appendingPathComponent("SDKSettings.json"))
+        try write("fixture module", to: resources.appendingPathComponent("iphoneos/xtool-prebuilt-modules/27.2/Swift.swiftmodule/arm64-apple-ios.swiftmodule"))
+        try toolchain.activateInstalledSDK(named: "iPhoneOS27.1.sdk")
+        try MobileProjectSDKSelection.pin("iPhoneOS27.2.sdk", in: project.root, using: toolchain)
+        let pinned = MobileBuildDoctor.check(entry: entry, toolchain: toolchain, engine: compiler)
+        try verify(pinned.permitsBuild && pinned.sdk == "iPhoneOS27.2.sdk"
+                   && toolchain.preferrediPhoneOSSDKName() == "iPhoneOS27.1.sdk", "Doctor inspects the pin without changing the default")
+        try fm.removeItem(at: pinnedSDK)
+        let stale = MobileBuildDoctor.check(entry: entry, toolchain: toolchain, engine: compiler)
+        let pinIssue = stale.findings.first { $0.action == .importSDK }
+        try verify(stale.status == .needsSetup && pinIssue?.detail.contains("Pinned SDK iPhoneOS27.2.sdk") == true,
+                   "a missing pin is a blocker, not a silent fallback")
+        do {
+            _ = try MobileProjectBuilder.build(project: project, toolchain: toolchain, engine: compiler, outputDirectory: builds)
+            try verify(false, "builder fell back to the default despite the missing pin")
+        } catch MobileBuildBackendError.toolchainInvalid(let detail) {
+            try verify(detail.contains("Pinned SDK iPhoneOS27.2.sdk"), "Doctor and builder diagnose the same pin")
+        }
+        try MobileProjectSDKSelection.pin(nil, in: project.root, using: toolchain)
+
         let mailbox = MobileBuildProgress()
         let first = try MobileProjectBuilder.build(project: project, toolchain: toolchain, engine: compiler,
                                                    outputDirectory: builds, event: { mailbox.record($0) })

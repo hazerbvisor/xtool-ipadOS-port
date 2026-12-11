@@ -37,10 +37,20 @@ enum HostAndSwiftPMChecks {
         let package = root.appendingPathComponent("Package.swift")
         try Data("// .plugin(name: \"NotAPlugin\")\nlet x = \".macro(name: foo)\"".utf8).write(to: package)
         try require(!MobileSwiftPMPreparation.inspect(in: root).declaresPluginsOrMacros, "strings/comments are not a macro")
+        let unprepared = MobileBuildCheck.inspect(in: root)
+        let unpreparedReport = MobileBuildDoctor.check(entry: unprepared, toolchain: nil, engine: nil)
+        try require(unprepared.route == .setup && unpreparedReport.status == .needsHost
+                    && unpreparedReport.findings.first?.action == .prepareOnHost,
+                    "unlocked SwiftPM app has the host preparation action")
+        try log.write(to: root.appendingPathComponent("Package.resolved"))
+        let locked = MobileBuildCheck.inspect(in: root)
+        let lockedReport = MobileBuildDoctor.check(entry: locked, toolchain: nil, engine: nil)
+        try require(locked.route == .setup && lockedReport.status == .needsHost
+                    && lockedReport.findings.first?.action == .prepareOnHost,
+                    "package lock still requires a prepared graph and a host action")
         try Data("targets: [.macro(name: \"MacroTool\")]".utf8).write(to: package)
         try require(MobileSwiftPMPreparation.inspect(in: root).declaresPluginsOrMacros, "real macro requires host")
         try require(MobileBuildCheck.discover(in: root).first?.route == .host, "Build Check routes the plugin to a host")
-        try log.write(to: root.appendingPathComponent("Package.resolved"))
         try json(["schemaVersion": 1, "product": "Demo", "swiftVersion": "Swift 6.4.3",
                   "pinCount": 1, "pinsSHA256": checksum], MobileSwiftPMPreparation.receiptName)
         let receipt = try MobileSwiftPMPreparation.validateReceipt(in: root)

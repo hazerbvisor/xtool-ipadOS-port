@@ -11,12 +11,18 @@ public enum MobileBuildCheck {
         case unsupported = "Not supported yet"
     }
 
+    enum SetupRequirement: Sendable, Hashable {
+        case projectConfiguration
+        case hostPreparation
+    }
+
     public struct Entry: Identifiable, Hashable, Sendable {
         public let root: URL
         public let relativePath: String
         public let route: Route
         public let detail: String
         public let hostConfigs: [String]
+        let setupRequirement: SetupRequirement
         public var id: URL { root }
         public var summary: String { "\(route.rawValue): \(detail)" }
         public var permitsLocalBuild: Bool { route == .local }
@@ -135,8 +141,9 @@ public enum MobileBuildCheck {
         if ["codemagic.yaml", "codemagic.yml"].contains(where: { fm.fileExists(atPath: root.appendingPathComponent($0).path) }) {
             hostConfigs.append("Codemagic configuration found; run the desired workflow on your build host.")
         }
-        func result(_ route: Route, _ detail: String) -> Entry {
-            Entry(root: root, relativePath: relativePath, route: route, detail: detail, hostConfigs: hostConfigs)
+        func result(_ route: Route, _ detail: String, setup: SetupRequirement = .projectConfiguration) -> Entry {
+            Entry(root: root, relativePath: relativePath, route: route, detail: detail, hostConfigs: hostConfigs,
+                  setupRequirement: setup)
         }
         if names.contains(MobileAppManifest.filename) {
             do {
@@ -146,8 +153,12 @@ public enum MobileBuildCheck {
                 }
                 let manifest = try JSONDecoder().decode(MobileAppManifest.self, from: Data(contentsOf: url))
                 _ = try manifest.allOrderedTargets()
-                if let swiftPM = try MobileSwiftPMPreparation.validateReceipt(in: root) {
-                    return result(.local, "\(manifest.name) · frozen SwiftPM graph · \(swiftPM.pinCount) pinned dependencies.")
+                do {
+                    if let swiftPM = try MobileSwiftPMPreparation.validateReceipt(in: root) {
+                        return result(.local, "\(manifest.name) · frozen SwiftPM graph · \(swiftPM.pinCount) pinned dependencies.")
+                    }
+                } catch {
+                    return result(.setup, "Re-export the frozen SwiftPM graph: \(error)", setup: .hostPreparation)
                 }
                 return result(.local, "\(manifest.name) · iOS \(manifest.deploymentTarget) · unsigned IPA. Build inputs and SDK are validated at build time.")
             } catch {
@@ -161,7 +172,7 @@ public enum MobileBuildCheck {
             } catch let issue as MobileXcodeProject.CompatibilityIssue {
                 switch issue {
                 case .needsHost(let detail): return result(.host, detail)
-                case .needsPreparation(let detail): return result(.setup, detail)
+                case .needsPreparation(let detail): return result(.setup, detail, setup: .hostPreparation)
                 }
             } catch {
                 return result(.setup, "Use a Mac build or prepare this project: \(error)")
@@ -172,7 +183,7 @@ public enum MobileBuildCheck {
         }
         if names.contains("Package.swift") {
             let assessment = MobileSwiftPMPreparation.inspect(in: root)
-            return result(assessment.declaresPluginsOrMacros ? .host : .setup, assessment.detail)
+            return result(assessment.declaresPluginsOrMacros ? .host : .setup, assessment.detail, setup: .hostPreparation)
         }
         if names.contains("Cargo.toml") { return result(.host, "Cargo project detected. Verify an iOS target and toolchain before expecting an IPA.") }
         if names.contains("pubspec.yaml") { return result(.host, "Dart/Flutter project detected. Use its normal toolchain and verify an iOS target.") }

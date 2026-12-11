@@ -45,7 +45,7 @@ public enum MobileBuildDoctor {
             case .host:
                 status = .needsHost; action = .prepareOnHost
             case .setup:
-                if route.detail.hasPrefix("Prepare the SwiftPM") {
+                if route.setupRequirement == .hostPreparation {
                     status = .needsHost; action = .prepareOnHost
                 } else {
                     status = .needsSetup; action = .reviewProject
@@ -154,19 +154,20 @@ public enum MobileBuildDoctor {
         }
         if let toolchain {
             do {
-                let config = try toolchain.mobileSwiftSDKConfiguration(repairShims: false)
+                let selected = try MobileProjectSDKSelection.applying(to: toolchain, in: route.root)
+                let config = try selected.mobileSwiftSDKConfiguration(repairShims: false)
                 sdkName = config.sdkURL.lastPathComponent
                 if let sdk = config.targetSDKVersion, version(sdk, isBefore: manifest.deploymentTarget) {
-                    block("SDK too old", "The project targets iOS \(manifest.deploymentTarget), but the active SDK is \(sdk). Import or select a compatible newer SDK.", action: .importSDK)
+                    block("SDK too old", "The project targets iOS \(manifest.deploymentTarget), but the selected SDK is \(sdk). Import or select a compatible newer SDK.", action: .importSDK)
                 }
-                do { _ = try MobileProjectBuilder.iOSCompilerRuntime(toolchain: toolchain, sdk: config, fileManager: .default) }
+                do { _ = try MobileProjectBuilder.iOSCompilerRuntime(toolchain: selected, sdk: config, fileManager: .default) }
                 catch { block("Incomplete SDK runtime", String(describing: error), action: .importSDK) }
             } catch { block("SDK not ready", "\(error). Import a prepared Darwin SDK compatible with the installed engine.", action: .importSDK) }
         } else {
             block("No active SDK", "Import a prepared Darwin SDK compatible with the installed engine.", action: .importSDK)
         }
         if manifest.resources?.contains(where: { $0.path == MobileXcodeProject.preparedCatalog }) == true {
-            notes.append(.init(title: "Prepared asset catalog", detail: "Uses the compiled Assets.car. Refresh it on a Mac after changing any asset catalog.", action: nil))
+            notes.append(.init(title: "Prepared asset catalog", detail: "Uses the compiled Assets.car and any prepared Swift asset symbols. Refresh them on a Mac after changing any asset catalog.", action: nil))
         }
         if manifest.binaryFrameworks?.isEmpty == false {
             notes.append(.init(title: "Binary dependencies", detail: "Build may fetch and verify the project’s pinned XCFramework archives.", action: nil))

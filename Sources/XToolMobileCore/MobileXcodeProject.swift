@@ -6,6 +6,7 @@ enum MobileXcodeProject {
     private static let appleFrameworks = ["Foundation", "UIKit", "SwiftUI"]
     static let preparedCatalog = "XToolPrepared/Assets.car"
     private static let preparedAssetInfo = "XToolPrepared/AssetInfo.plist"
+    static let preparedAssetSymbols = "XToolPrepared/GeneratedAssetSymbols.swift"
 
     enum CompatibilityIssue: Error, CustomStringConvertible {
         case needsHost(String)
@@ -255,6 +256,26 @@ enum MobileXcodeProject {
             }
         }
         guard !sources.isEmpty else { throw invalid("The Xcode application has no Swift sources.") }
+        if usesPreparedCatalog {
+            // Xcode 15+ generates typed color/image symbols by default. Swift
+            // code such as Image(.brandMark) cannot build from Assets.car alone.
+            let setting = s["ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS"]?.uppercased() ?? "YES"
+            switch setting {
+            case "NO", "FALSE", "0":
+                break
+            case "YES", "TRUE", "1":
+                guard let source = try? MobileProjectPaths.input(preparedAssetSymbols, root: root),
+                      let info = try? source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      info.isRegularFile == true, let size = info.fileSize, (1...4_194_304).contains(size) else {
+                    throw CompatibilityIssue.needsPreparation(
+                        "Build the same iOS target on a Mac and copy Xcode’s GeneratedAssetSymbols.swift to \(preparedAssetSymbols), or build the app on that Mac. Projects that don’t use typed asset symbols can set Generate Asset Symbols to NO."
+                    )
+                }
+                sources.insert(preparedAssetSymbols)
+            default:
+                throw CompatibilityIssue.needsHost("The Xcode asset symbol setting must be a literal YES or NO; build this configuration on a Mac.")
+            }
+        }
         var swiftFlags: [String] = []
         if let raw = s["SWIFT_VERSION"], !raw.isEmpty {
             let modes = ["4": "4", "4.0": "4", "4.2": "4.2", "5": "5", "5.0": "5", "6": "6", "6.0": "6"]

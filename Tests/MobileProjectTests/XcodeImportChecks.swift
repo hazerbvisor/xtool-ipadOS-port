@@ -11,8 +11,9 @@ enum XcodeImportChecks {
         let pbxURL = project.appendingPathComponent("project.pbxproj")
         try fm.createDirectory(at: project, withIntermediateDirectories: true)
         try fm.createDirectory(at: root.appendingPathComponent("App"), withIntermediateDirectories: true)
-        try Data("import SwiftUI\n@main struct Hello: App { var body: some Scene { WindowGroup { Text(\"Hi\") } } }\n".utf8)
-            .write(to: root.appendingPathComponent("App/Hello.swift"))
+        let hello = root.appendingPathComponent("App/Hello.swift")
+        let plainSource = "import SwiftUI\n@main struct Hello: App { var body: some Scene { WindowGroup { Text(\"Hi\") } } }\n"
+        try Data(plainSource.utf8).write(to: hello)
         try Data("{\"hello\":true}\n".utf8).write(to: root.appendingPathComponent("App/message.json"))
         try Data("let catalystOnly = true\n".utf8).write(to: root.appendingPathComponent("App/Catalyst.swift"))
         try Data("Catalyst resource\n".utf8).write(to: root.appendingPathComponent("App/catalyst.txt"))
@@ -124,11 +125,29 @@ enum XcodeImportChecks {
         let assetInfo = root.appendingPathComponent("XToolPrepared/AssetInfo.plist")
         try PropertyListSerialization.data(fromPropertyList: ["CFBundleIconName": "FixtureIcon"], format: .xml, options: 0)
             .write(to: assetInfo)
+        try expectBlock(synced, MobileXcodeProject.preparedAssetSymbols)
+        let missingSymbols = MobileBuildDoctor.check(entry: MobileBuildCheck.inspect(in: root), toolchain: nil, engine: nil)
+        try check(missingSymbols.status == .needsHost && missingSymbols.findings.first?.action == .prepareOnHost,
+                  "Assets.car alone cannot advertise readiness when Xcode normally generates symbols")
+        let symbolsOff = synced.replacingOccurrences(of: "GENERATE_INFOPLIST_FILE = YES;",
+            with: "GENERATE_INFOPLIST_FILE = YES; ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS = NO;")
+        try write(symbolsOff)
+        let stringAssets = try MobileAppManifest.load(from: root)
+        try check(stringAssets.targets.first?.sources == ["App/Hello.swift"], "explicitly disabling symbols preserves the string-only asset path")
+
+        try write(synced)
+        try Data("import SwiftUI\n@main struct Hello: App { var body: some Scene { WindowGroup { Image(.brandMark) } } }\n".utf8).write(to: hello)
+        let generated = root.appendingPathComponent(MobileXcodeProject.preparedAssetSymbols)
+        try Data("import UIKit\nextension ImageResource { static let brandMark = ImageResource(name: \"BrandMark\", bundle: .main) }\n".utf8)
+            .write(to: generated)
         let prepared = try MobileAppManifest.load(from: root)
+        try check(prepared.targets.first?.sources == ["App/Hello.swift", MobileXcodeProject.preparedAssetSymbols],
+                  "typed consumer and host-prepared Swift symbols are in the same compile target")
         try check(prepared.resources?.contains { $0.path == MobileXcodeProject.preparedCatalog && $0.destination == "Assets.car" } == true,
                   "prepared asset bundle is copied as Assets.car")
         try check(prepared.infoPlist == "XToolPrepared/AssetInfo.plist", "prepared icon metadata copied")
         try fm.removeItem(at: catalog)
+        try Data(plainSource.utf8).write(to: hello)
         try write(fixture)
 
         let cargo = root.appendingPathComponent("AnotherProject")
