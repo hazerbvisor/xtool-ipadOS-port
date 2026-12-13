@@ -11,30 +11,134 @@ struct ResolvedMobileBinaryFramework: Sendable {
     let frameworkURL: URL
 
     var searchPath: URL { frameworkURL.deletingLastPathComponent() }
+
+    /// Static XCFramework slices are linked into the app. Dylibs also need
+    /// their complete runtime bundle at the install-name path for dyld.
+    func embeddedFiles() throws -> [MobileIPAFile] {
+        let fm = FileManager.default
+        let root = frameworkURL.resolvingSymlinksInPath().standardizedFileURL
+        let binary = root.appendingPathComponent(name)
+        guard try binary.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw MobileProjectBuildError.invalid("Missing executable for \(name).framework")
+        }
+        guard try isDynamic(binary) else { return [] }
+
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                         options: [.skipsHiddenFiles]) else {
+            throw MobileProjectBuildError.invalid("Cannot read \(name).framework")
+        }
+        let prefix = root.path + "/"
+        let developmentFiles: Set<String> = ["Headers", "PrivateHeaders", "Modules", "_CodeSignature"]
+        var files: [MobileIPAFile] = []
+        for case let item as URL in walker {
+            let values = try item.resourceValues(forKeys: keys)
+            if developmentFiles.contains(item.lastPathComponent) {
+                if values.isDirectory == true { walker.skipDescendants() }
+                continue
+            }
+            // The ZIP resolver materializes valid framework symlinks on import.
+            let canonical = item.resolvingSymlinksInPath().standardizedFileURL
+            guard values.isSymbolicLink != true, canonical.path.hasPrefix(prefix) else {
+                throw MobileProjectBuildError.invalid("Invalid file in \(name).framework: \(item.lastPathComponent)")
+            }
+            if values.isRegularFile == true {
+                let relative = String(canonical.path.dropFirst(prefix.count))
+                files.append(.init(sourceURL: canonical,
+                    relativePath: "Frameworks/\(root.lastPathComponent)/\(relative)",
+                    isExecutable: item.lastPathComponent == name || fm.isExecutableFile(atPath: item.path)))
+            }
+        }
+        guard files.contains(where: { $0.sourceURL.path == binary.path }) else {
+            throw MobileProjectBuildError.invalid("Cannot package the \(name).framework executable")
+        }
+        return files.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    private func isDynamic(_ binary: URL) throws -> Bool {
+        let file = try FileHandle(forReadingFrom: binary)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        func invalid() -> MobileProjectBuildError {
+            .invalid("\(name).framework does not contain a supported arm64 iOS library")
+        }
+        func read(_ count: Int, at offset: UInt64) throws -> [UInt8] {
+            guard offset <= length, UInt64(count) <= length - offset else { throw invalid() }
+            try file.seek(toOffset: offset)
+            let bytes = [UInt8](try file.read(upToCount: count) ?? Data())
+            guard bytes.count == count else { throw invalid() }
+            return bytes
+        }
+        func word(_ bytes: [UInt8], at offset: Int, count: Int = 4, littleEndian: Bool) -> UInt64 {
+            (0..<count).reduce(UInt64(0)) { value, index in
+                value | (UInt64(bytes[offset + index]) << (8 * (littleEndian ? index : count - 1 - index)))
+            }
+        }
+        func classify(at offset: UInt64, size: UInt64) throws -> Bool {
+            guard size >= 8 else { throw invalid() }
+            if try read(8, at: offset).elementsEqual("!<arch>\n".utf8) { return false }
+            guard size >= 32 else { throw invalid() }
+            let entry = try read(32, at: offset)
+            guard word(entry, at: 0, littleEndian: true) == 0xfeedfacf,
+                  word(entry, at: 4, littleEndian: true) == 0x0100000c,
+                  (word(entry, at: 8, littleEndian: true) & 0xffffff) <= 1 else { throw invalid() }
+            switch word(entry, at: 12, littleEndian: true) {
+            case 6: return true  // MH_DYLIB
+            case 1: return false // MH_OBJECT
+            default: throw invalid()
+            }
+        }
+
+        let header = try read(8, at: 0)
+        let magic = word(header, at: 0, littleEndian: false)
+        guard [0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca].contains(magic) else {
+            return try classify(at: 0, size: length)
+        }
+        let littleEndian = magic == 0xbebafeca || magic == 0xbfbafeca
+        let wide = magic == 0xcafebabf || magic == 0xbfbafeca
+        let stride = wide ? 32 : 20
+        let count = word(header, at: 4, littleEndian: littleEndian)
+        guard count <= 64, count * UInt64(stride) <= length - 8 else { throw invalid() }
+        for i in 0..<count {
+            let entry = try read(stride, at: 8 + i * UInt64(stride))
+            guard word(entry, at: 0, littleEndian: littleEndian) == 0x0100000c,
+                  (word(entry, at: 4, littleEndian: littleEndian) & 0xffffff) <= 1 else { continue }
+            let sizeWidth = wide ? 8 : 4
+            let offset = word(entry, at: 8, count: sizeWidth, littleEndian: littleEndian)
+            let size = word(entry, at: 8 + sizeWidth, count: sizeWidth, littleEndian: littleEndian)
+            guard offset <= length, size <= length - offset else { throw invalid() }
+            return try classify(at: offset, size: size)
+        }
+        throw invalid()
+    }
 }
 
 enum MobileBinaryFrameworkResolver {
     static func resolve(
         _ specifications: [MobileAppManifest.BinaryFramework],
         cacheDirectory: URL,
-        log: @escaping @Sendable (String) -> Void = { _ in }
+        log: @Sendable (String) -> Void = { _ in },
+        isCancelled: @Sendable () -> Bool = { false }
     ) throws -> [ResolvedMobileBinaryFramework] {
         guard !specifications.isEmpty else { return [] }
 
         let fm = FileManager.default
-        let cacheRoot = cacheDirectory.appendingPathComponent("binary-frameworks", isDirectory: true)
+        let cacheRoot = cacheDirectory.appendingPathComponent("BinaryFrameworks", isDirectory: true)
         try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
 
         return try specifications.map { specification in
+            if isCancelled() { throw CancellationError() }
             let checksum = specification.checksum.lowercased()
-            let artifactRoot = cacheRoot.appendingPathComponent(checksum, isDirectory: true)
+            let artifactRoot = cacheRoot.appendingPathComponent("\(checksum)-\(specification.name)", isDirectory: true)
             let marker = artifactRoot.appendingPathComponent("resolved-framework.txt")
 
             if let relativePath = try? String(contentsOf: marker, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !relativePath.isEmpty {
-                let cached = artifactRoot.appendingPathComponent(relativePath)
-                if fm.fileExists(atPath: cached.path) {
+                let cached = artifactRoot.appendingPathComponent(relativePath).resolvingSymlinksInPath().standardizedFileURL
+                if cached.path.hasPrefix(artifactRoot.resolvingSymlinksInPath().standardizedFileURL.path + "/"),
+                   cached.lastPathComponent == "\(specification.name).framework",
+                   fm.fileExists(atPath: cached.appendingPathComponent(specification.name).path) {
                     log("Binary framework cache hit: \(specification.name)")
                     return ResolvedMobileBinaryFramework(name: specification.name, frameworkURL: cached)
                 }
@@ -61,6 +165,7 @@ enum MobileBinaryFrameworkResolver {
                 )
             }
 
+            if isCancelled() { throw CancellationError() }
             let actualChecksum = MobileSHA256.hexDigest(archiveData)
             guard actualChecksum == checksum else {
                 throw MobileProjectBuildError.invalid(
@@ -69,11 +174,10 @@ enum MobileBinaryFrameworkResolver {
             }
             log("Verified SHA-256: \(specification.name)")
 
-            let archiveURL = temporary.appendingPathComponent("artifact.zip")
-            try archiveData.write(to: archiveURL, options: .atomic)
             let extracted = temporary.appendingPathComponent("extracted", isDirectory: true)
             try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
             try MobileZIPExtractor.extract(archiveData, to: extracted)
+            if isCancelled() { throw CancellationError() }
 
             let xcframework = try findXCFramework(in: extracted, fileManager: fm)
             let framework = try selectDeviceFramework(
@@ -186,6 +290,10 @@ enum MobileBinaryFrameworkResolver {
         }
 
         if libraryURL.pathExtension.lowercased() == "framework" {
+            guard libraryURL.lastPathComponent == "\(expectedName).framework",
+                  fileManager.fileExists(atPath: libraryURL.appendingPathComponent(expectedName).path) else {
+                throw MobileProjectBuildError.invalid("XCFramework does not contain \(expectedName).framework/\(expectedName)")
+            }
             return libraryURL
         }
 
@@ -239,7 +347,7 @@ enum MobileBinaryFrameworkResolver {
     }
 }
 
-private enum MobileZIPExtractor {
+enum MobileZIPExtractor {
     private struct Entry {
         let path: String
         let method: UInt16
@@ -248,10 +356,12 @@ private enum MobileZIPExtractor {
         let uncompressedSize: Int
         let localHeaderOffset: Int
         let externalAttributes: UInt32
+        let crc32: UInt32
     }
 
-    static func extract(_ archive: Data, to destination: URL) throws {
-        let bytes = [UInt8](archive)
+    static func extract(_ archive: Data, to destination: URL, importingWorkspace: Bool = false) throws {
+        // Use Data indexing rather than allocating a second full-size buffer.
+        let bytes = archive
         guard let eocd = findEOCD(bytes) else {
             throw MobileProjectBuildError.invalid("Binary framework archive is not a supported ZIP file")
         }
@@ -268,11 +378,16 @@ private enum MobileZIPExtractor {
             throw MobileProjectBuildError.invalid("Multi-disk or ZIP64 binary archives are not supported")
         }
 
+        guard !importingWorkspace || entryCount <= MobileWorkspaceImport.maxEntries else {
+            throw MobileProjectBuildError.invalid("ZIP contains too many project files.")
+        }
         var entries: [Entry] = []
         entries.reserveCapacity(entryCount)
         var cursor = centralOffset
+        var expandedBytes = 0
+        var acceptedLargeRustudioLibrary = false
         for _ in 0..<entryCount {
-            guard cursor + 46 <= bytes.count, read32(bytes, cursor) == 0x02014b50 else {
+            guard cursor + 46 <= centralOffset + centralSize, read32(bytes, cursor) == 0x02014b50 else {
                 throw MobileProjectBuildError.invalid("Corrupt ZIP central directory")
             }
             let flags = read16(bytes, cursor + 8)
@@ -288,12 +403,36 @@ private enum MobileZIPExtractor {
                 throw MobileProjectBuildError.invalid("ZIP64 binary archives are not supported")
             }
             let end = cursor + 46 + nameLength + extraLength + commentLength
-            guard nameLength > 0, end <= bytes.count else {
+            guard nameLength > 0, end <= centralOffset + centralSize else {
                 throw MobileProjectBuildError.invalid("Corrupt ZIP entry metadata")
             }
             let nameData = Data(bytes[(cursor + 46)..<(cursor + 46 + nameLength)])
             guard let name = String(data: nameData, encoding: .utf8) else {
                 throw MobileProjectBuildError.invalid("Binary archive contains a non-UTF8 path")
+            }
+            if importingWorkspace {
+                let size = Int(uncompressed)
+                guard size <= MobileWorkspaceImport.maxExpanded - expandedBytes else {
+                    throw MobileProjectBuildError.invalid("ZIP expands beyond the 512 MiB project limit.")
+                }
+                if size > MobileWorkspaceImport.maxFile {
+                    let relative = MobileWorkspaceImport.rustudioLibraryPath
+                    let type = (externalAttributes >> 16) & 0o170000
+                    guard !acceptedLargeRustudioLibrary, (type == 0 || type == 0o100000),
+                          name == relative || name == "Rustudio-XTool/" + relative else {
+                        throw MobileProjectBuildError.invalid("ZIP exceeds the 64 MiB file limit at \(name).")
+                    }
+                    guard size <= MobileWorkspaceImport.maxRustudioLibrary else {
+                        throw MobileProjectBuildError.invalid("The Rustudio static library exceeds 384 MiB.")
+                    }
+                    guard method == 0, compressed == uncompressed else {
+                        throw MobileProjectBuildError.invalid(
+                            "This Rustudio kit contains a large compressed library. Extract it in Files and open the Rustudio-XTool folder, or download a newly built kit."
+                        )
+                    }
+                    acceptedLargeRustudioLibrary = true
+                }
+                expandedBytes += size
             }
             entries.append(
                 Entry(
@@ -303,7 +442,8 @@ private enum MobileZIPExtractor {
                     compressedSize: Int(compressed),
                     uncompressedSize: Int(uncompressed),
                     localHeaderOffset: Int(localOffset),
-                    externalAttributes: externalAttributes
+                    externalAttributes: externalAttributes,
+                    crc32: read32(bytes, cursor + 16)
                 )
             )
             cursor = end
@@ -318,7 +458,7 @@ private enum MobileZIPExtractor {
             let target: URL
         }
 
-        func decodedPayload(for entry: Entry) throws -> Data {
+        func payloadRange(for entry: Entry) throws -> Range<Int> {
             let local = entry.localHeaderOffset
             guard local + 30 <= bytes.count, read32(bytes, local) == 0x04034b50 else {
                 throw MobileProjectBuildError.invalid("Corrupt ZIP local header for \(entry.path)")
@@ -327,11 +467,15 @@ private enum MobileZIPExtractor {
             let localExtraLength = Int(read16(bytes, local + 28))
             let dataStart = local + 30 + localNameLength + localExtraLength
             let dataEnd = dataStart + entry.compressedSize
-            guard dataStart >= 0, dataEnd <= bytes.count else {
+            guard dataStart >= 0, dataEnd <= centralOffset else {
                 throw MobileProjectBuildError.invalid("Corrupt ZIP payload for \(entry.path)")
             }
 
-            let compressedData = Data(bytes[dataStart..<dataEnd])
+            return dataStart..<dataEnd
+        }
+
+        func decodedPayload(for entry: Entry) throws -> Data {
+            let compressedData = Data(bytes[try payloadRange(for: entry)])
             let decoded: Data
             switch entry.method {
             case 0:
@@ -343,14 +487,44 @@ private enum MobileZIPExtractor {
                     "Unsupported ZIP compression method \(entry.method) for \(entry.path)"
                 )
             }
-            guard decoded.count == entry.uncompressedSize else {
-                throw MobileProjectBuildError.invalid("ZIP size mismatch for \(entry.path)")
+            guard decoded.count == entry.uncompressedSize,
+                  !importingWorkspace || Self.checksum(decoded) == entry.crc32 else {
+                throw MobileProjectBuildError.invalid("ZIP size or checksum mismatch for \(entry.path)")
             }
             return decoded
         }
 
+        // Only workspace imports can reach this path, after the central
+        // directory has validated the one allowed large, uncompressed library.
+        // Write/check it a chunk at a time rather than allocate a second copy.
+        func writeLargeStoredPayload(for entry: Entry, to output: URL) throws {
+            let range = try payloadRange(for: entry)
+            guard range.count == entry.uncompressedSize,
+                  fm.createFile(atPath: output.path, contents: nil) else {
+                throw MobileProjectBuildError.invalid("Could not create \(entry.path).")
+            }
+            let handle = try FileHandle(forWritingTo: output)
+            defer { try? handle.close() }
+            var crc = UInt32.max
+            var start = range.lowerBound
+            while start < range.upperBound {
+                try Task.checkCancellation()
+                let end = min(start + 1_048_576, range.upperBound)
+                let chunk = Data(bytes[start..<end])
+                crc = updateChecksum(crc, with: chunk)
+                try handle.write(contentsOf: chunk)
+                start = end
+            }
+            guard ~crc == entry.crc32 else {
+                throw MobileProjectBuildError.invalid("ZIP checksum mismatch for \(entry.path)")
+            }
+        }
+
         var deferredSymlinks: [DeferredSymlink] = []
+        var spellings: [String: String] = [:]
+        var written: Set<String> = []
         for entry in entries {
+            if importingWorkspace { try Task.checkCancellation() }
             guard (entry.flags & 0x0001) == 0 else {
                 throw MobileProjectBuildError.invalid("Encrypted ZIP entries are not supported")
             }
@@ -362,7 +536,22 @@ private enum MobileZIPExtractor {
 
             let unixMode = UInt16((entry.externalAttributes >> 16) & 0xffff)
             let fileType = unixMode & 0o170000
-            let output = root.appendingPathComponent(entry.path).standardizedFileURL
+            let isDirectory = entry.path.hasSuffix("/") || fileType == 0o040000
+            let output: URL
+            if importingWorkspace {
+                guard [0, 0o040000, 0o100000].contains(fileType) else {
+                    throw MobileProjectBuildError.invalid("Project ZIPs cannot contain symbolic links or special files.")
+                }
+                let relative = entry.path.hasSuffix("/") ? String(entry.path.dropLast()) : entry.path
+                if relative.split(separator: "/").contains(where: { MobileWorkspaceImport.ignored(String($0)) }) { continue }
+                output = try MobileWorkspaceTools.destination(relative, in: root)
+                try MobileWorkspaceImport.recordSpelling(relative, in: &spellings)
+                guard written.insert(relative).inserted else {
+                    throw MobileProjectBuildError.invalid("Repeated ZIP member: \(relative).")
+                }
+            } else {
+                output = root.appendingPathComponent(entry.path).standardizedFileURL
+            }
             guard output.path == root.path || output.path.hasPrefix(root.path + "/") else {
                 throw MobileProjectBuildError.invalid("Unsafe path in binary archive: \(entry.path)")
             }
@@ -391,22 +580,25 @@ private enum MobileZIPExtractor {
                 continue
             }
 
-            let isDirectory = entry.path.hasSuffix("/") || fileType == 0o040000
             if isDirectory {
                 try fm.createDirectory(at: output, withIntermediateDirectories: true)
                 continue
             }
 
-            let decoded = try decodedPayload(for: entry)
             try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try decoded.write(to: output, options: .atomic)
+            if importingWorkspace, entry.uncompressedSize > MobileWorkspaceImport.maxFile {
+                try writeLargeStoredPayload(for: entry, to: output)
+            } else {
+                let decoded = try decodedPayload(for: entry)
+                try decoded.write(to: output, options: .atomic)
+            }
 
             // Data.write creates regular files with the process default mode
             // (typically 0644), which strips executable bits from framework
             // binaries such as Foo.framework/Foo. Preserve the UNIX permission
             // bits recorded in the ZIP central directory so embedded dynamic
             // frameworks remain installable and loadable on iOS.
-            let permissions = Int(unixMode & 0o7777)
+            let permissions = importingWorkspace ? (unixMode & 0o100 == 0 ? 0o644 : 0o755) : Int(unixMode & 0o7777)
             if permissions != 0 {
                 try fm.setAttributes(
                     [.posixPermissions: permissions],
@@ -452,7 +644,27 @@ private enum MobileZIPExtractor {
         }
     }
 
-    private static func findEOCD(_ bytes: [UInt8]) -> Int? {
+    private static let crcTable: [UInt32] = (0..<256).map { value in
+        (0..<8).reduce(UInt32(value)) { crc, _ in
+            (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xedb8_8320)
+        }
+    }
+
+    private static func checksum(_ data: Data) -> UInt32 {
+        ~updateChecksum(UInt32.max, with: data)
+    }
+
+    private static func updateChecksum(_ initial: UInt32, with data: Data) -> UInt32 {
+        data.withUnsafeBytes { buffer in
+            var crc = initial
+            for byte in buffer {
+                crc = (crc >> 8) ^ crcTable[Int((crc ^ UInt32(byte)) & 0xff)]
+            }
+            return crc
+        }
+    }
+
+    private static func findEOCD(_ bytes: Data) -> Int? {
         guard bytes.count >= 22 else { return nil }
         let minimum = max(0, bytes.count - 22 - Int(UInt16.max))
         var index = bytes.count - 22
@@ -496,11 +708,11 @@ private enum MobileZIPExtractor {
         #endif
     }
 
-    private static func read16(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
+    private static func read16(_ bytes: Data, _ offset: Int) -> UInt16 {
         UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
     }
 
-    private static func read32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+    private static func read32(_ bytes: Data, _ offset: Int) -> UInt32 {
         UInt32(bytes[offset])
             | (UInt32(bytes[offset + 1]) << 8)
             | (UInt32(bytes[offset + 2]) << 16)
@@ -508,7 +720,34 @@ private enum MobileZIPExtractor {
     }
 }
 
-private enum MobileSHA256 {
+enum MobileSHA256 {
+    static func fileDigest(_ url: URL, maxSize: UInt64) throws -> String {
+        let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values.isRegularFile == true, let size = values.fileSize, size >= 0, UInt64(size) <= maxSize else {
+            throw MobileProjectBuildError.invalid("Cannot fingerprint \(url.lastPathComponent)")
+        }
+        #if canImport(CryptoKit)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hasher = SHA256()
+        var total: UInt64 = 0
+        while let chunk = try file.read(upToCount: 1_048_576), !chunk.isEmpty {
+            total += UInt64(chunk.count)
+            guard total <= UInt64(size) else {
+                throw MobileProjectBuildError.invalid("Input changed while fingerprinting")
+            }
+            hasher.update(data: chunk)
+        }
+        guard total == UInt64(size) else { throw MobileProjectBuildError.invalid("Input changed while fingerprinting") }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        #else
+        guard size <= 32_000_000 else { throw MobileProjectBuildError.invalid("Large-file hashing needs CryptoKit") }
+        let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard bytes.count == size else { throw MobileProjectBuildError.invalid("Input changed while fingerprinting") }
+        return hexDigest(bytes)
+        #endif
+    }
+
     static func hexDigest(_ data: Data) -> String {
         #if canImport(CryptoKit)
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

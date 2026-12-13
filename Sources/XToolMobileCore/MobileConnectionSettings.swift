@@ -22,6 +22,26 @@ public enum MobileConnectionSettings {
         return url
     }
 
+    /// Commit-pinned public file URL. Authenticate only with the separate API
+    /// client; never put credentials or a mutable branch in this URL.
+    public static func githubPublicSourceURL(repository: String, commit: String, path: String) -> URL? {
+        let name = repository.split(separator: "/", omittingEmptySubsequences: false)
+        let file = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard name.count == 2, name.allSatisfy({ component in
+            !component.isEmpty && component != "." && component != ".." &&
+                component.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
+        }),
+        [40, 64].contains(commit.utf8.count), commit.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+        !path.contains("\\"), !path.contains("\0"),
+        file.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = "raw.githubusercontent.com"
+        parts.path = "/\(repository)/\(commit)/\(path)"
+        return parts.url
+    }
+
     public static func githubFailure(status: Int, rateLimited: Bool = false) -> String {
         if status == 429 || (status == 403 && rateLimited) {
             return "GitHub’s request limit was reached. Wait for it to reset, then retry; signing in increases the public request allowance."

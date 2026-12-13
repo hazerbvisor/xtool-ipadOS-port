@@ -61,6 +61,9 @@ if [[ -n "$INSTALL_NAME_TOOL" ]]; then
 fi
 
 for name in llvm-tblgen clang-tblgen llvm-ar llvm-ranlib llvm-config llvm-profdata; do
+  if [[ "${XTOOL_SOURCE_MATCHED_HOST_TOOLS:-0}" == 1 && "$name" == *-tblgen ]]; then
+    continue
+  fi
   tool="$(find_tool "$name" "$name*" || true)"
   if [[ -n "$tool" ]]; then
     ln -sfn "$tool" "$SHIM_DIR/$name"
@@ -79,9 +82,9 @@ cd "$ROOT"
 run_engine() {
   if [[ "$MODE" == "configure" ]]; then
     echo '=== prepare + iOS compatibility patches ==='
-    env PATH="$SHIM_DIR:$PATH" bash scripts/build-mobile-compiler-engine.sh prepare
-    bash scripts/patch-mobile-compiler-ios-sources.sh
-    bash scripts/patch-mobile-compiler-sdk-macro-declarations.sh
+    env PATH="$SHIM_DIR:$PATH" bash scripts/build-mobile-compiler-engine.sh prepare || return
+    bash scripts/patch-mobile-compiler-ios-sources.sh || return
+    bash scripts/patch-mobile-compiler-sdk-macro-declarations.sh || return
     echo
   fi
 
@@ -91,7 +94,10 @@ run_engine() {
   # extracted Darwin Swift resources/SwiftShims while targeting iPhoneOS.
   if [[ "$MODE" == "configure" || "$MODE" == "build" ]]; then
     echo '=== SwiftCompilerSources Darwin SDK patch ==='
-    bash scripts/patch-mobile-swift-compiler-sources-sdk.sh
+    bash scripts/patch-mobile-swift-compiler-sources-sdk.sh || return
+    if [[ "${SWIFT_COMPILER_TAG:-}" == swift-6.4.3-RELEASE ]]; then
+      bash scripts/patch-mobile-compiler-ast-bridge.sh || return
+    fi
     echo
   fi
 

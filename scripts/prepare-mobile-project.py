@@ -6,6 +6,7 @@ are rebuilt on iPad; native dependency objects are carried over from the host.
 Only the Python standard library is required. Never executes anything on iPad.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -200,6 +201,53 @@ def macho_dependencies(executable):
     return names
 
 
+def stage_dynamic_dependency(install_name, inputs):
+    """Retain dyld's relative path and put the actual binary in the link graph."""
+    relative = install_name.removeprefix('@rpath/')
+    components = relative.split('/')
+    if any(part in ('', '.', '..') or '\\' in part for part in components):
+        raise ValueError(f'Invalid relative install name: {install_name}')
+    binary = inputs.build.joinpath(*components)
+    if not binary.is_file():
+        raise ValueError(f'Dynamic dependency must be supplied in build directory: {install_name}')
+
+    # Framework executables normally have no suffix. Copy both that exact
+    # linker input and its enclosing bundle (Info.plist, resources, etc.).
+    for index, part in enumerate(components[:-1]):
+        if part.endswith('.framework'):
+            bundle = components[:index + 1]
+            resource = {'path': inputs.copy(inputs.build.joinpath(*bundle)),
+                        'destination': 'Frameworks/' + '/'.join(bundle)}
+            break
+    else:
+        resource = {'path': inputs.copy(binary), 'destination': 'Frameworks/' + relative}
+    return inputs.copy(binary), resource
+
+
+def locked_dependencies(project):
+    path = project / 'Package.resolved'
+    if path.is_symlink():
+        raise ValueError('Package.resolved must not be a symbolic link')
+    if not path.exists():
+        return None, None, 0
+    if not path.is_file() or path.stat().st_size > 2_097_152:
+        raise ValueError('Package.resolved must be a regular file of at most 2 MiB')
+    data = path.read_bytes()
+    lock = json.loads(data)
+    if not isinstance(lock, dict):
+        raise ValueError('Invalid SwiftPM Package.resolved')
+    if lock.get('version') == 1:
+        lock = lock.get('object') or {}
+    pins = lock.get('pins') if isinstance(lock, dict) else None
+    if not isinstance(pins, list) or any(not isinstance(pin, dict) for pin in pins):
+        raise ValueError('Invalid pins in Package.resolved')
+    return data, hashlib.sha256(data).hexdigest(), len(pins)
+
+
+def write_json(path, payload):
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, default=Path.cwd())
@@ -209,6 +257,10 @@ def main():
     parser.add_argument('--deployment-target', default='16.0')
     parser.add_argument('--configuration', default='debug', choices=['debug', 'release'])
     parser.add_argument('--swift-sdk', default='arm64-apple-ios')
+    parser.add_argument('--swift-sdks-path', type=Path, help='Directory containing the host Swift SDK collection')
+    parser.add_argument('--cache-directory', type=Path, help='Stable SwiftPM scratch directory (default is the project .build)')
+    parser.add_argument('--build-system', choices=['native', 'swiftbuild'], default='native')
+    parser.add_argument('--update-pins', action='store_true', help='Allow SwiftPM to update Package.resolved on the host')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--skip-build', action='store_true', help='Use an existing successful host build')
     parser.add_argument('--zip', action='store_true', help='Also create a ZIP to transfer and extract in iPad Files')
@@ -223,10 +275,39 @@ def main():
         raise ValueError(f'ZIP already exists: {output}.zip')
     swift = os.environ.get('XTOOL_HOST_SWIFTC', shutil.which('swiftc') or 'swiftc')
     swift_tool = str(Path(swift).with_name('swift')) if Path(swift).is_absolute() else 'swift'
-    build_args = [swift_tool, 'build', '--product', args.product, '--swift-sdk', args.swift_sdk, '-c', args.configuration]
+    if args.skip_build and args.update_pins:
+        raise ValueError('--update-pins requires a new host build')
+    before, old_digest, _ = locked_dependencies(project)
+    host_version = run([swift, '--version'], project).splitlines()[0]
+    build_args = [swift_tool, 'build', '--build-system', args.build_system,
+                  '--product', args.product, '--swift-sdk', args.swift_sdk, '-c', args.configuration]
+    if args.swift_sdks_path:
+        build_args += ['--swift-sdks-path', str(args.swift_sdks_path.resolve())]
+    if args.cache_directory:
+        build_args += ['--scratch-path', str(args.cache_directory.resolve())]
+    if not args.update_pins:
+        build_args += ['--disable-automatic-resolution']
     if not args.skip_build:
-        subprocess.run(build_args, cwd=project, check=True)
+        try:
+            subprocess.run(build_args, cwd=project, check=True)
+        except subprocess.CalledProcessError as error:
+            if before is None and not args.update_pins:
+                raise ValueError('Host build failed with dependency resolution locked. If dependencies need pins, run again with --update-pins after reviewing Package.swift.') from error
+            raise
+    lock, pins_digest, pin_count = locked_dependencies(project)
+    if not args.update_pins and pins_digest != old_digest:
+        raise ValueError('Package.resolved changed during the locked host build; inspect the changes before exporting.')
     build = Path(run(build_args + ['--show-bin-path'], project).strip()).resolve()
+    cache_stamp = build / f'.xtool-preparation-{hashlib.sha256(args.product.encode()).hexdigest()[:16]}.json'
+    package_manifest = project / 'Package.swift'
+    inputs_key = {'product': args.product, 'configuration': args.configuration, 'sdk': args.swift_sdk,
+                  'swiftVersion': host_version, 'pinsSHA256': pins_digest,
+                  'packageManifestSHA256': hashlib.sha256(package_manifest.read_bytes()).hexdigest()
+                      if package_manifest.is_file() else None}
+    if args.skip_build and cache_stamp.is_file() and json.loads(cache_stamp.read_text()) != inputs_key:
+        raise ValueError('Package.swift, pins or toolchain changed since the cached build. Omit --skip-build to refresh it.')
+    if not args.skip_build:
+        write_json(cache_stamp, inputs_key)
     description = json.loads((build / 'description.json').read_text())
     commands = {c['moduleName']: c for c in description.get('swiftCommands', {}).values()}
     if not commands:
@@ -306,6 +387,8 @@ def main():
         for bundle in build.glob('*.bundle'):
             resources.append({'path': inputs.copy(bundle), 'destination': bundle.name})
         frameworks, libraries = set(args.framework), set(args.library)
+        dynamic_inputs = {}
+        dynamic_resources = {}
         for install in install_names:
             if install.startswith('/System/Library/Frameworks/'):
                 frameworks.add(install.split('/')[4].removesuffix('.framework'))
@@ -314,23 +397,27 @@ def main():
                 if name not in ('System.B', 'objc.A', 'c++', 'c++.1'):
                     libraries.add(name)
             elif install.startswith('@rpath/'):
-                library = build / install.removeprefix('@rpath/')
-                if not library.is_file():
-                    raise ValueError(f'Dynamic dependency must be supplied in build directory: {install}')
-                resources.append({'path': inputs.copy(library), 'destination': 'Frameworks/' + library.name})
+                link_input, resource = stage_dynamic_dependency(install, inputs)
+                dynamic_inputs[link_input] = None
+                dynamic_resources[resource['destination']] = resource
             else:
                 raise ValueError(f'Unsupported dependency install name: {install}')
         manifest = {'schemaVersion': 1, 'name': args.product, 'bundleIdentifier': args.bundle_id,
                     'deploymentTarget': args.deployment_target, 'executableTarget': target, 'targets': targets,
-                    'linkFiles': [inputs.copy(p) for p in native], 'frameworks': sorted(frameworks),
-                    'libraries': sorted(libraries), 'resources': resources}
+                    'linkFiles': [inputs.copy(p) for p in native] + list(dynamic_inputs),
+                    'frameworks': sorted(frameworks), 'libraries': sorted(libraries),
+                    'resources': resources + list(dynamic_resources.values())}
         if args.product == 'XToolMobileApp':
             manifest.update(reuseCompilerEngine=True, reuseBundledRuntime=True)
         inputs.finish_modulemaps()
-        if (project / 'Package.resolved').is_file():
-            shutil.copy2(project / 'Package.resolved', output / 'Package.resolved')
+        if lock is not None:
+            (output / 'Package.resolved').write_bytes(lock)
+        write_json(output / 'xtool-swiftpm.json', {
+            'schemaVersion': 1, 'product': args.product, 'swiftVersion': host_version,
+            'pinsSHA256': pins_digest, 'pinCount': pin_count,
+        })
         (output / 'Preparation.txt').write_text(
-            f'Product: {args.product}\nHost: {run([swift, "--version"], project)}\n'
+            f'Product: {args.product}\nHost: {host_version}\nPinned dependencies: {pin_count}\n'
             f'Swift source modules: {len(targets)}\nPrebuilt native link inputs: {len(native)}\n'
             'Dependencies and generated sources are frozen at preparation time.\n'
             'Package manifest changes, native dependency changes and generator changes require preparation again.\n'

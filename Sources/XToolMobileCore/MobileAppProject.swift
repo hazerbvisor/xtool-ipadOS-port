@@ -16,12 +16,62 @@ public struct MobileAppManifest: Codable, Sendable {
     public var moduleSearchPaths: [String]?
     public var linkerFlags: [String]?
     public var infoPlist: String?
+    var xcodeInfoPlist: XcodeInfoPlist?
     public var shortVersion: String?
     public var buildVersion: String?
     public var reuseCompilerEngine: Bool?
     public var reuseBundledRuntime: Bool?
     public var extensions: [AppExtension]?
     public var binaryFrameworks: [BinaryFramework]?
+    public var nativeArtifacts: [NativeArtifact]?
+
+    /// Only overrides explicitly changed in the on-device target editor.
+    var projectSettings: MobileTargetOverrides?
+
+    /// Typed settings produced by the standalone .xcodeproj importer. The
+    /// package defaults remain unchanged for projects using an explicit plist.
+    struct XcodeInfoPlist: Codable, Sendable {
+        enum Orientation: String, Codable, Sendable {
+            case portrait = "UIInterfaceOrientationPortrait"
+            case portraitUpsideDown = "UIInterfaceOrientationPortraitUpsideDown"
+            case landscapeLeft = "UIInterfaceOrientationLandscapeLeft"
+            case landscapeRight = "UIInterfaceOrientationLandscapeRight"
+        }
+
+        let deviceFamilies: [Int]?
+        let orientations: [Orientation]?
+        let phoneOrientations: [Orientation]?
+        let padOrientations: [Orientation]?
+        let indirectInputEvents: Bool?
+        let generateSceneManifest: Bool?
+        let generateLaunchScreen: Bool?
+        let requiresFullScreen: Bool?
+
+        var values: [String: Any] {
+            var plist: [String: Any] = [:]
+            if let deviceFamilies { plist["UIDeviceFamily"] = deviceFamilies }
+            if let orientations = orientations ?? phoneOrientations {
+                plist["UISupportedInterfaceOrientations"] = orientations.map(\.rawValue)
+            }
+            if let phoneOrientations {
+                plist["UISupportedInterfaceOrientations~iphone"] = phoneOrientations.map(\.rawValue)
+            }
+            if let orientations = padOrientations ?? orientations {
+                plist["UISupportedInterfaceOrientations~ipad"] = orientations.map(\.rawValue)
+            }
+            if let indirectInputEvents {
+                plist["UIApplicationSupportsIndirectInputEvents"] = indirectInputEvents
+            }
+            if generateSceneManifest == true {
+                plist["UIApplicationSceneManifest"] = [
+                    "UIApplicationSupportsMultipleScenes": true,
+                    "UISceneConfigurations": [String: Any](),
+                ] as [String: Any]
+            }
+            if let requiresFullScreen { plist["UIRequiresFullScreen"] = requiresFullScreen }
+            return plist
+        }
+    }
 
     public struct Target: Codable, Sendable {
         public var name: String
@@ -42,10 +92,24 @@ public struct MobileAppManifest: Codable, Sendable {
     /// A checksum-pinned remote XCFramework archive. XTool Mobile downloads each
     /// archive once, verifies SHA-256, selects the arm64 iOS device slice, and
     /// adds the contained framework to Swift/Clang and LLD search paths.
+    /// Dynamic frameworks are also embedded in the unsigned IPA.
     public struct BinaryFramework: Codable, Sendable {
         public var name: String
         public var url: String
         public var checksum: String
+    }
+
+    /// A precompiled, project-local iOS arm64 static library or object file.
+    public struct NativeArtifact: Codable, Sendable {
+        public enum Language: String, Codable, Sendable {
+            case rust, zig, c, cpp, objectiveC = "objective-c", objectiveCpp = "objective-c++", other
+        }
+        public var language: Language
+        public var path: String
+        public init(language: Language, path: String) {
+            self.language = language
+            self.path = path
+        }
     }
 
     /// One embedded Foundation-style app extension (.appex).
@@ -65,6 +129,7 @@ public struct MobileAppManifest: Codable, Sendable {
         public var librarySearchPaths: [String]?
         public var moduleSearchPaths: [String]?
         public var linkerFlags: [String]?
+        public var nativeArtifacts: [NativeArtifact]?
     }
 
     public static let filename = "xtool-mobile.json"
@@ -72,61 +137,14 @@ public struct MobileAppManifest: Codable, Sendable {
     public static func load(from root: URL) throws -> Self {
         let url = root.appendingPathComponent(filename)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            throw MobileProjectBuildError.invalid(
-                "This project needs xtool-mobile.json. For SwiftPM projects, prepare it with scripts/prepare-mobile-project.py on your build host first."
-            )
+            if !MobileXcodeProject.candidates(in: root).isEmpty {
+                return try MobileXcodeProject.manifest(in: root)
+            }
+            throw MobileProjectBuildError.invalid(MobileBuildCheck.summary(in: root))
         }
-        var manifest = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-        // Validate user-controlled URLs/checksums before any network access.
+        let manifest = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
         _ = try manifest.allOrderedTargets()
-        try manifest.applyBinaryFrameworks(projectRoot: root)
         return manifest
-    }
-
-    private mutating func applyBinaryFrameworks(projectRoot: URL) throws {
-        let specifications = binaryFrameworks ?? []
-        guard !specifications.isEmpty else { return }
-
-        // Keep binary artifacts inside a hidden project-local cache. This gives
-        // the existing mobile compiler deterministic ${PROJECT}-relative -F
-        // paths without changing the stable linker/compiler pipeline.
-        let artifactCache = projectRoot.appendingPathComponent(".xtool-mobile-cache", isDirectory: true)
-        let resolved = try MobileBinaryFrameworkResolver.resolve(
-            specifications,
-            cacheDirectory: artifactCache
-        )
-        let root = projectRoot.resolvingSymlinksInPath().standardizedFileURL
-
-        for binary in resolved {
-            let searchPath = binary.searchPath.resolvingSymlinksInPath().standardizedFileURL
-            guard searchPath.path.hasPrefix(root.path + "/") else {
-                throw MobileProjectBuildError.invalid(
-                    "Resolved binary framework escaped project cache: \(binary.name)"
-                )
-            }
-            let relativeSearchPath = String(searchPath.path.dropFirst(root.path.count + 1))
-            let expandedSearchPath = "${PROJECT}/\(relativeSearchPath)"
-
-            if let targetIndex = targets.firstIndex(where: { $0.name == executableTarget }) {
-                var swiftFlags = targets[targetIndex].swiftFlags ?? []
-                swiftFlags += ["-F", expandedSearchPath]
-                targets[targetIndex].swiftFlags = swiftFlags
-
-                var cFlags = targets[targetIndex].cFlags ?? []
-                cFlags += ["-F", expandedSearchPath]
-                targets[targetIndex].cFlags = cFlags
-            }
-
-            var flags = linkerFlags ?? []
-            flags += ["-F", expandedSearchPath]
-            linkerFlags = flags
-
-            var linkedFrameworks = frameworks ?? []
-            if !linkedFrameworks.contains(binary.name) {
-                linkedFrameworks.append(binary.name)
-            }
-            frameworks = linkedFrameworks
-        }
     }
 
     /// Dependency closure for the host app, with missing dependencies and cycles rejected.

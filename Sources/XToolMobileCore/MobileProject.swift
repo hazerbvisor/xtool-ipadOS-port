@@ -31,9 +31,11 @@ public struct MobileProject: Sendable, Hashable {
             throw MobileBuildBackendError.backendUnavailable("Selected project folder is unavailable")
         }
 
-        guard fileManager.fileExists(atPath: packageManifest.path) ||
-              fileManager.fileExists(atPath: root.appendingPathComponent(MobileAppManifest.filename).path) else {
-            throw MobileBuildBackendError.backendUnavailable("Select a folder containing xtool-mobile.json or Package.swift")
+        let snapshot = root.appendingPathComponent(".xtool/github.json")
+        guard fileManager.fileExists(atPath: snapshot.path) ||
+              MobileBuildCheck.hasBuildMarker(in: root) ||
+              MobileBuildCheck.discover(in: root).contains(where: { $0.relativePath != "." }) else {
+            throw MobileBuildBackendError.backendUnavailable("Select a GitHub checkout or a folder with a recognized build project")
         }
     }
 }

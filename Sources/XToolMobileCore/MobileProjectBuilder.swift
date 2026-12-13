@@ -3,6 +3,7 @@ import Foundation
 public struct MobileProjectBuildOutput: Sendable {
     public let ipaURL: URL
     public let logURL: URL
+    public let receipt: MobileIPAReceipt
 }
 
 public protocol MobileProjectCompiler: Sendable {
@@ -33,14 +34,20 @@ public enum MobileProjectBuilder {
         toolchain: PreparedToolchain,
         engine: any MobileProjectCompiler,
         outputDirectory: URL,
+        cacheMode: MobileBuildCacheMode = .reuse,
+        event: @escaping @Sendable (MobileBuildEvent) -> Void = { _ in },
         log: @escaping @Sendable (String) -> Void = { _ in },
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) throws -> MobileProjectBuildOutput {
         let fm = FileManager.default
+        if isCancelled() { throw CancellationError() }
+        let swiftPM = try MobileSwiftPMPreparation.validateReceipt(in: project.root)
         let manifest = try MobileAppManifest.load(from: project.root)
+        if isCancelled() { throw CancellationError() }
         let targets = try manifest.orderedTargets()
         let appExtensions = manifest.extensions ?? []
         let totalProgress = targets.count + appExtensions.count + 2
+        let toolchain = try MobileProjectSDKSelection.applying(to: toolchain, in: project.root)
         let sdk = try toolchain.mobileSwiftSDKConfiguration()
         guard engine.supportsMachOLLD else {
             throw MobileProjectBuildError.invalid("Mach-O linker is unavailable")
@@ -64,9 +71,13 @@ public enum MobileProjectBuilder {
             String(describing: engineAttributes?[.modificationDate]),
             String(describing: engineAttributes?[.size]),
             String(describing: sdkAttributes?[.modificationDate]),
+            swiftPM?.pinsSHA256 ?? "",
             manifestIdentity,
         ].joined(separator: "\n")
-        let cache = try MobileModuleCache.directory(in: outputDirectory, identity: cacheIdentity)
+        let cache = switch cacheMode {
+        case .reuse: try MobileModuleCache.directory(in: outputDirectory, identity: cacheIdentity)
+        case .fresh: work.appendingPathComponent("ModuleCache", isDirectory: true)
+        }
 
         // Product and target names commonly match. Keep their filesystem namespaces
         // separate so LLD never receives a target directory as -o.
@@ -77,19 +88,41 @@ public enum MobileProjectBuilder {
         try fm.createDirectory(at: products, withIntermediateDirectories: true)
 
         let logURL = work.appendingPathComponent("build.log")
-        fm.createFile(atPath: logURL.path, contents: nil)
+        guard fm.createFile(atPath: logURL.path, contents: nil) else {
+            throw MobileProjectBuildError.invalid("Could not create build.log")
+        }
         let logFile = try FileHandle(forWritingTo: logURL)
         defer { try? logFile.close() }
 
-        func report(_ line: String) {
+        let eventURL = work.appendingPathComponent("build-events.jsonl")
+        let eventFile = fm.createFile(atPath: eventURL.path, contents: nil)
+            ? (try? FileHandle(forWritingTo: eventURL)) : nil
+        defer { try? eventFile?.close() }
+        let emit: @Sendable (MobileBuildEvent.Kind, String) -> Void = { kind, title in
+            let value = MobileBuildEvent(kind: kind, title: title)
+            if let eventFile, var data = try? JSONEncoder().encode(value) {
+                data.append(10)
+                try? eventFile.write(contentsOf: data)
+                try? eventFile.synchronize()
+            }
+            event(value)
+        }
+        let report: @Sendable (String) -> Void = { line in
             try? logFile.write(contentsOf: Data((line + "\n").utf8))
             try? logFile.synchronize()
+            if line.hasPrefix("Downloading binary framework:") || line.hasPrefix("Binary framework cache hit:") {
+                emit(.dependency, line)
+            }
             log(line)
+        }
+        if let swiftPM {
+            report("SwiftPM frozen graph: \(swiftPM.product), \(swiftPM.pinCount) pinned dependencies")
         }
         var currentStage = "Preparing build"
         func stage(_ name: String) throws {
             currentStage = name
             try MobileBuildLogRecovery.checkpoint(in: work, stage: name)
+            emit(.phase(for: name), name)
             report(name)
         }
         func checkCancellation() throws {
@@ -125,11 +158,39 @@ public enum MobileProjectBuilder {
             report("Embedded app extensions: " + appExtensions.map(\.name).joined(separator: ", "))
         }
         report("Build log: \(logURL.path)")
-        report("Reusable module cache: \(cache.path)")
+        if cacheMode == .fresh {
+            report("Fresh compiler cache for this build. Existing caches are unchanged.")
+            emit(.cache, "Using an isolated compiler cache")
+        } else {
+            report("Reusable module cache: \(cache.path)")
+            emit(.cache, fm.enumerator(atPath: cache.path)?.nextObject() != nil
+                 ? "Cached SDK and header modules available" : "Preparing reusable compiler cache")
+        }
         report("Build progress: 0/\(totalProgress)")
 
         do {
             try stage("Preparing build")
+
+            let binaryFrameworks: [ResolvedMobileBinaryFramework]
+            if let specifications = manifest.binaryFrameworks, !specifications.isEmpty {
+                try stage("Resolving binary frameworks")
+                // Use an app-owned build cache, not files supplied by a project snapshot.
+                binaryFrameworks = try MobileBinaryFrameworkResolver.resolve(
+                    specifications,
+                    cacheDirectory: outputDirectory,
+                    log: report,
+                    isCancelled: isCancelled
+                )
+            } else {
+                binaryFrameworks = []
+            }
+            try checkCancellation()
+            let frameworkSearchArguments = binaryFrameworks.flatMap { ["-F", $0.searchPath.path] }
+            let embeddedFrameworks = try binaryFrameworks.flatMap { try $0.embeddedFiles() }
+
+            let nativeArtifacts = try MobileNativeArtifacts.resolve(
+                manifest.nativeArtifacts, root: project.root, deploymentTarget: manifest.deploymentTarget
+            )
 
             // Direct LLD invocation bypasses the Clang driver's automatic compiler-rt
             // linkage, including __isPlatformVersionAtLeast. Resolve it before compiling
@@ -141,6 +202,23 @@ public enum MobileProjectBuilder {
             )
             report("iOS compiler runtime: \(compilerRuntime.path)")
 
+            var pendingSwiftJobs: [(MobileSwiftJobCache.Job, URL, URL)] = []
+            var earlierModules: [String] = []
+            var trackedSwiftJobs: [MobileSwiftJobCache.Job] = []
+            var reusedSwiftJob = false
+            let allSources = try targets.map { target in
+                try checkCancellation()
+                var seen: Set<URL> = []
+                return try target.sources
+                    .flatMap { try MobileProjectPaths.files($0, root: project.root) }
+                    .filter { seen.insert($0).inserted }
+            }
+            let hasNativeSources = allSources.contains { $0.contains { MobileClangProjectSource($0) != nil } }
+            let eligibleCache = cacheMode == .reuse && !hasNativeSources ? MobileSwiftJobCache.prepare(
+                project: project, manifest: manifest, targets: targets,
+                toolchain: toolchain, sdk: sdk, engine: engine, outputDirectory: outputDirectory
+            ) : nil
+            var jobCache = eligibleCache
             var objects: [URL] = []
             var moduleMaps: [URL] = []
             for target in targets {
@@ -154,71 +232,26 @@ public enum MobileProjectBuilder {
                 let targetWork = targetRoot.appendingPathComponent(target.name, isDirectory: true)
                 try fm.createDirectory(at: targetWork, withIntermediateDirectories: true)
 
-                var seen: Set<URL> = []
-                let sources = try target.sources
-                    .flatMap { try MobileProjectPaths.files($0, root: project.root) }
-                    .filter { seen.insert($0).inserted }
+                let sources = allSources[targetIndex]
                 let swiftSources = sources.filter { $0.pathExtension == "swift" }
-                let nativeSources = sources.filter {
-                    ["c", "m", "mm", "cpp", "cc", "cxx"].contains($0.pathExtension)
-                }
+                let nativeSources = sources.compactMap(MobileClangProjectSource.init)
                 guard !swiftSources.isEmpty || !nativeSources.isEmpty || target.moduleMap != nil else {
                     throw MobileProjectBuildError.invalid("Target \(target.name) has no compilable sources")
                 }
 
                 let headers = try (target.headerSearchPaths ?? []).map(input)
-                for (index, source) in nativeSources.enumerated() {
+                for (index, nativeSource) in nativeSources.enumerated() {
                     try checkCancellation()
                     guard engine.supportsClangFrontend else {
                         throw MobileProjectBuildError.invalid("Clang frontend is unavailable")
                     }
                     let object = targetWork.appendingPathComponent("native-\(index).o")
-                    let ext = source.pathExtension
-                    let language = [
-                        "m": "objective-c",
-                        "mm": "objective-c++",
-                        "cpp": "c++",
-                        "cc": "c++",
-                        "cxx": "c++",
-                    ][ext] ?? "c"
-                    var args = [
-                        "-triple", targetTriple,
-                        "-emit-obj",
-                        "-x", language,
-                        "-isysroot", sdk.sdkURL.path,
-                        "-mrelocation-model", "pic",
-                        "-pic-level", "2",
-                        "-fblocks",
-                        // XTool invokes Clang's frontend directly instead of the driver.
-                        // Match the driver's Darwin/GCC compatibility macros so Apple
-                        // SDK headers don't reject the compiler or hide C declarations.
-                        "-fgnuc-version=4.2.1",
-                        "-O0",
-                    ]
-                    // Match Apple's Clang C++ header search order. libc++ must come
-                    // before Clang's builtin wrappers and the SDK C headers because
-                    // libc++ compatibility wrappers use #include_next to reach them.
-                    if language.contains("++") {
-                        args += [
-                            "-std=c++17",
-                            "-fcxx-exceptions",
-                            "-fexceptions",
-                            "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include/c++/v1").path,
-                        ]
-                    }
-                    if let clang = sdk.clangBuiltinHeaders {
-                        args += [
-                            "-resource-dir", clang.deletingLastPathComponent().path,
-                            "-internal-isystem", clang.path,
-                        ]
-                    }
-                    args += [
-                        "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include").path,
-                        "-iframework", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path,
-                    ]
-                    if language.hasPrefix("objective-c") {
-                        args += ["-fobjc-runtime=ios-\(manifest.deploymentTarget)", "-fobjc-arc"]
-                    }
+                    let source = nativeSource.url
+                    var args = nativeSource.frontendArguments(
+                        triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk,
+                        moduleCache: cache, moduleMaps: moduleMaps
+                    )
+                    args += frameworkSearchArguments
                     for header in headers { args += ["-I", header.path] }
                     args += (target.cFlags ?? []).map(expand)
                     args += [source.path, "-o", object.path]
@@ -259,6 +292,7 @@ public enum MobileProjectBuilder {
                     }
                     if let version = sdk.targetSDKVersion { args += ["-target-sdk-version", version] }
                     if let name = sdk.targetSDKName { args += ["-target-sdk-name", name] }
+                    args += frameworkSearchArguments
                     for path in sdk.includeSearchPaths { args += ["-I", path.path] }
                     for path in manifest.moduleSearchPaths ?? [] { args += ["-I", try input(path).path] }
                     for header in headers { args += ["-Xcc", "-I", "-Xcc", header.path] }
@@ -271,26 +305,42 @@ public enum MobileProjectBuilder {
 
                     // Let ClangImporter place libc++ ahead of its builtin wrapper headers.
                     let hasMainFile = swiftSources.contains { $0.lastPathComponent == "main.swift" }
-                    if target.parseAsLibrary ?? (target.name != manifest.executableTarget || !hasMainFile) {
-                        args += ["-parse-as-library"]
-                    }
+                    let asLibrary = target.parseAsLibrary ?? (target.name != manifest.executableTarget || !hasMainFile)
+                    if asLibrary { args += ["-parse-as-library"] }
                     args += (target.swiftFlags ?? []).map(expand)
                     args += [
                         "-module-name", target.name,
                         "-emit-module-path", module.path,
                         "-o", object.path,
                     ]
-                    try stage("Compiling \(target.name) (Swift)")
-                    try checked(
-                        engine.runSwiftFrontend(
-                            arguments: args,
-                            diagnosticsURL: targetWork.appendingPathComponent("swift.stderr")
-                        ),
-                        job: target.name,
-                        output: object
-                    )
-                    guard fm.fileExists(atPath: module.path) else {
-                        throw MobileProjectBuildError.invalid("Missing Swift module: \(target.name)")
+                    let reusable = jobCache?.job(target: target, sources: swiftSources,
+                                                  earlierModules: earlierModules, triple: targetTriple,
+                                                  asLibrary: asLibrary)
+                    if reusable == nil { jobCache = nil }
+                    if let reusable {
+                        earlierModules.append(reusable.key)
+                        trackedSwiftJobs.append(reusable)
+                    }
+                    if reusable?.restore(object: object, module: module) == true {
+                        reusedSwiftJob = true
+                        emit(.cache, "Reused unchanged Swift target \(target.name)")
+                        report("Reused unchanged Swift target \(target.name)")
+                    } else {
+                        let sourceLabel = swiftSources.count == 1
+                            ? swiftSources[0].lastPathComponent : "\(swiftSources.count) Swift files"
+                        try stage("Compiling \(target.name) · \(sourceLabel)")
+                        try checked(
+                            engine.runSwiftFrontend(
+                                arguments: args,
+                                diagnosticsURL: targetWork.appendingPathComponent("swift.stderr")
+                            ),
+                            job: target.name,
+                            output: object
+                        )
+                        guard fm.fileExists(atPath: module.path) else {
+                            throw MobileProjectBuildError.invalid("Missing Swift module: \(target.name)")
+                        }
+                        if let reusable { pendingSwiftJobs.append((reusable, object, module)) }
                     }
                     objects.append(object)
                 }
@@ -331,13 +381,19 @@ public enum MobileProjectBuilder {
                     link += ["-L", path.path]
                 }
             }
+            link += frameworkSearchArguments
             link += ["-F", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path]
             for path in manifest.librarySearchPaths ?? [] { link += ["-L", try input(path).path] }
             link += objects.map(\.path)
+            link += nativeArtifacts.map(\.path)
             for path in manifest.linkFiles ?? [] { link.append(try input(path).path) }
             link.append(compilerRuntime.path)
             link += ["-lSystem", "-lobjc", "-lc++"]
-            for framework in manifest.frameworks ?? [] { link += ["-framework", framework] }
+            var linkedFrameworks: Set<String> = []
+            for framework in (manifest.frameworks ?? []) + binaryFrameworks.map(\.name)
+                where linkedFrameworks.insert(framework).inserted {
+                link += ["-framework", framework]
+            }
             for library in manifest.libraries ?? [] { link += ["-l" + library] }
             // Mach-O object LC_LINKER_OPTION records carry Swift/framework autolinks.
             link += ["-o", executable.path]
@@ -367,7 +423,7 @@ public enum MobileProjectBuilder {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
             try checkCancellation()
 
-            var files: [MobileIPAFile] = []
+            var files = embeddedFrameworks
 
             // Build each extension as a separate Mach-O executable. Keeping this out
             // of the host link prevents extension-only objects from leaking into the
@@ -384,7 +440,9 @@ public enum MobileProjectBuilder {
                     compilerRuntime: compilerRuntime,
                     work: work,
                     cache: cache,
-                    log: log,
+                    frameworkSearchArguments: frameworkSearchArguments,
+                    log: report,
+                    stage: stage,
                     isCancelled: isCancelled
                 )
                 files.append(contentsOf: extensionFiles)
@@ -403,10 +461,10 @@ public enum MobileProjectBuilder {
 
                 for file in try MobileProjectPaths.files(resource.path, root: project.root) {
                     let canonicalFile = file.resolvingSymlinksInPath().standardizedFileURL
-                    if ["xcassets", "storyboard", "xib"].contains(canonicalFile.pathExtension)
+                    if ["xcassets", "storyboard", "xib", "metal"].contains(canonicalFile.pathExtension.lowercased())
                         || canonicalFile.path.contains(".xcassets/") {
                         throw MobileProjectBuildError.invalid(
-                            "Compile asset catalogs/storyboards on the host before importing: \(canonicalFile.lastPathComponent)"
+                            "Compile asset catalogs, storyboards, or Metal files on the host before importing: \(canonicalFile.lastPathComponent)"
                         )
                     }
 
@@ -459,7 +517,7 @@ public enum MobileProjectBuilder {
             }
 
             let ipa = work.appendingPathComponent("\(manifest.name)-unsigned.ipa")
-            let extraPlist: [String: Any]
+            var extraPlist = manifest.xcodeInfoPlist?.values ?? [:]
             if let path = manifest.infoPlist {
                 guard let dict = try PropertyListSerialization.propertyList(
                     from: Data(contentsOf: input(path)),
@@ -469,37 +527,78 @@ public enum MobileProjectBuilder {
                         "Info.plist must contain a dictionary"
                     )
                 }
-                extraPlist = dict
-            } else {
-                extraPlist = [:]
+                extraPlist.merge(dict) { _, custom in custom }
+            }
+
+            if let settings = manifest.projectSettings {
+                try settings.apply(to: &extraPlist, manifest: manifest)
+                if let directory = settings.iconDirectory {
+                    files += try MobileProjectIcon.files(in: directory, root: project.root)
+                }
             }
 
             try stage("Packaging unsigned IPA")
+            try checkCancellation()
+            // Do not publish a build that was cancelled during packaging.
+            let stagedIPA = work.appendingPathComponent(".\(manifest.name)-pending.ipa")
+            defer { try? fm.removeItem(at: stagedIPA) }
+            let configuration = MobileIPAConfiguration(
+                productName: manifest.name,
+                executableName: manifest.name,
+                bundleIdentifier: manifest.bundleIdentifier,
+                displayName: manifest.name,
+                shortVersion: manifest.shortVersion ?? "1.0",
+                buildVersion: manifest.buildVersion ?? "1",
+                minimumOSVersion: manifest.deploymentTarget,
+                generatesLaunchScreen: manifest.xcodeInfoPlist?.generateLaunchScreen ?? true
+            )
             try MobileIPAPackager.packageUnsignedIPA(
                 executableURL: executable,
-                configuration: MobileIPAConfiguration(
-                    productName: manifest.name,
-                    executableName: manifest.name,
-                    bundleIdentifier: manifest.bundleIdentifier,
-                    displayName: manifest.name,
-                    shortVersion: manifest.shortVersion ?? "1.0",
-                    buildVersion: manifest.buildVersion ?? "1",
-                    minimumOSVersion: manifest.deploymentTarget
-                ),
+                configuration: configuration,
                 additionalFiles: files,
                 additionalInfoPlist: extraPlist,
-                outputURL: ipa
+                outputURL: stagedIPA,
+                isCancelled: isCancelled
             )
+            try stage("Validating IPA")
+            let receipt = try MobileIPAPackager.validate(
+                archiveURL: stagedIPA, configuration: configuration,
+                additionalPaths: files.map(\.relativePath), isCancelled: isCancelled
+            )
+            try checkCancellation()
+            let cacheInputsStillMatch = trackedSwiftJobs.allSatisfy { $0.inputsStillMatch() }
+            let toolchainStillMatches: Bool
+            if reusedSwiftJob || !pendingSwiftJobs.isEmpty, let eligibleCache {
+                toolchainStillMatches = eligibleCache.toolchainIdentity ==
+                    (try? MobileSwiftJobCache.identity(toolchain: toolchain, sdk: sdk, engine: engine))
+            } else { toolchainStillMatches = false }
+            if reusedSwiftJob, !cacheInputsStillMatch || !toolchainStillMatches {
+                throw MobileProjectBuildError.invalid("Swift inputs changed during the build. Retry to build the updated sources.")
+            }
+            try checkCancellation()
+            try fm.moveItem(at: stagedIPA, to: ipa)
+            do {
+                try checkCancellation()
+                try MobileBuildLogRecovery.checkpoint(in: work, stage: currentStage, status: .succeeded)
+            } catch {
+                try? fm.removeItem(at: ipa)
+                throw error
+            }
+            // Commit no incremental outputs for failed/cancelled builds or
+            // when the managed toolchain changed during this attempt.
+            if jobCache != nil, cacheInputsStillMatch, toolchainStillMatches, !isCancelled() {
+                for (job, object, module) in pendingSwiftJobs where !isCancelled() {
+                    try? job.publish(object: object, module: module)
+                }
+            }
             report("SUCCESS: \(ipa.lastPathComponent)")
             report("Build progress: \(totalProgress)/\(totalProgress)")
-            try MobileBuildLogRecovery.checkpoint(
-                in: work,
-                stage: currentStage,
-                status: .succeeded
-            )
-            return MobileProjectBuildOutput(ipaURL: ipa, logURL: logURL)
+            emit(.success, "Validated unsigned IPA")
+            return MobileProjectBuildOutput(ipaURL: ipa, logURL: logURL, receipt: receipt)
         } catch {
-            report("BUILD FAILED: \(error)")
+            emit(error is CancellationError ? .cancelled : .failure,
+                 error is CancellationError ? "Build cancelled" : "Build failed")
+            report(error is CancellationError ? "BUILD CANCELLED" : "BUILD FAILED: \(error)")
             try? MobileBuildLogRecovery.checkpoint(
                 in: work,
                 stage: currentStage,
@@ -511,7 +610,7 @@ public enum MobileProjectBuilder {
 
     /// Only use the device iOS builtins archive from the imported Darwin tree.
     /// Host Linux, macOS and iOS simulator runtimes are not substitutes.
-    private static func iOSCompilerRuntime(
+    static func iOSCompilerRuntime(
         toolchain: PreparedToolchain,
         sdk: MobileSwiftSDKConfiguration,
         fileManager: FileManager

@@ -16,11 +16,16 @@ enum MobileAppExtensionBuilder {
         compilerRuntime: URL,
         work: URL,
         cache: URL,
-        log: @escaping @Sendable (String) -> Void,
+        frameworkSearchArguments: [String],
+        log: (String) -> Void,
+        stage: (String) throws -> Void,
         isCancelled: @escaping @Sendable () -> Bool
     ) throws -> [MobileIPAFile] {
         let fm = FileManager.default
         let targets = try manifest.orderedTargets(for: appExtension.executableTarget)
+        let nativeArtifacts = try MobileNativeArtifacts.resolve(
+            appExtension.nativeArtifacts, root: project.root, deploymentTarget: manifest.deploymentTarget
+        )
         let extensionRoot = work.appendingPathComponent("AppExtensions/\(appExtension.name)", isDirectory: true)
         let targetRoot = extensionRoot.appendingPathComponent("Targets", isDirectory: true)
         let modules = extensionRoot.appendingPathComponent("Modules", isDirectory: true)
@@ -53,7 +58,6 @@ enum MobileAppExtensionBuilder {
                 .replacingOccurrences(of: "${SWIFT_RESOURCES}", with: sdk.swiftResourceDirectory.path)
         }
 
-        log("Building app extension \(appExtension.name)")
         let targetTriple = "arm64-apple-ios\(manifest.deploymentTarget)"
         var objects: [URL] = []
         var moduleMaps: [URL] = []
@@ -63,7 +67,7 @@ enum MobileAppExtensionBuilder {
 
         for target in targets {
             try checkCancellation()
-            log("Compiling extension target \(target.name)")
+            try stage("Compiling \(appExtension.name): \(target.name)")
             let targetWork = targetRoot.appendingPathComponent(target.name, isDirectory: true)
             try fm.createDirectory(at: targetWork, withIntermediateDirectories: true)
             var seen: Set<URL> = []
@@ -71,60 +75,27 @@ enum MobileAppExtensionBuilder {
                 .flatMap { try MobileProjectPaths.files($0, root: project.root) }
                 .filter { seen.insert($0).inserted }
             let swiftSources = sources.filter { $0.pathExtension == "swift" }
-            let nativeSources = sources.filter {
-                ["c", "m", "mm", "cpp", "cc", "cxx"].contains($0.pathExtension)
-            }
+            let nativeSources = sources.compactMap(MobileClangProjectSource.init)
             guard !swiftSources.isEmpty || !nativeSources.isEmpty || target.moduleMap != nil else {
                 throw MobileProjectBuildError.invalid("Target \(target.name) has no compilable sources")
             }
 
             let headers = try (target.headerSearchPaths ?? []).map(input)
-            for (index, source) in nativeSources.enumerated() {
+            for (index, nativeSource) in nativeSources.enumerated() {
                 try checkCancellation()
                 guard engine.supportsClangFrontend else {
                     throw MobileProjectBuildError.invalid("Clang frontend is unavailable")
                 }
                 let object = targetWork.appendingPathComponent("native-\(index).o")
-                let ext = source.pathExtension
-                let language = [
-                    "m": "objective-c",
-                    "mm": "objective-c++",
-                    "cpp": "c++",
-                    "cc": "c++",
-                    "cxx": "c++",
-                ][ext] ?? "c"
-                var args = [
-                    "-triple", targetTriple,
-                    "-emit-obj",
-                    "-x", language,
-                    "-isysroot", sdk.sdkURL.path,
-                    "-mrelocation-model", "pic",
-                    "-pic-level", "2",
-                    "-fblocks",
-                    "-O0",
-                ]
-                if let clang = sdk.clangBuiltinHeaders {
-                    args += [
-                        "-resource-dir", clang.deletingLastPathComponent().path,
-                        "-internal-isystem", clang.path,
-                    ]
-                }
-                args += [
-                    "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include").path,
-                    "-iframework", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path,
-                ]
-                if language.contains("++") {
-                    args += [
-                        "-std=c++17", "-fcxx-exceptions", "-fexceptions",
-                        "-internal-isystem", sdk.sdkURL.appendingPathComponent("usr/include/c++/v1").path,
-                    ]
-                }
-                if language.hasPrefix("objective-c") {
-                    args += ["-fobjc-runtime=ios-\(manifest.deploymentTarget)", "-fobjc-arc"]
-                }
+                var args = nativeSource.frontendArguments(
+                    triple: targetTriple, deploymentTarget: manifest.deploymentTarget, sdk: sdk,
+                    moduleCache: cache, moduleMaps: moduleMaps
+                )
+                args += frameworkSearchArguments
                 for header in headers { args += ["-I", header.path] }
                 args += (target.cFlags ?? []).map(expand)
-                args += [source.path, "-o", object.path]
+                args += [nativeSource.url.path, "-o", object.path]
+                try stage("Compiling \(appExtension.name): \(nativeSource.url.lastPathComponent)")
                 try checked(
                     engine.runClangFrontend(
                         arguments: args,
@@ -161,6 +132,7 @@ enum MobileAppExtensionBuilder {
                 }
                 if let version = sdk.targetSDKVersion { args += ["-target-sdk-version", version] }
                 if let name = sdk.targetSDKName { args += ["-target-sdk-name", name] }
+                args += frameworkSearchArguments
                 for path in sdk.includeSearchPaths { args += ["-I", path.path] }
                 for path in manifest.moduleSearchPaths ?? [] { args += ["-I", try input(path).path] }
                 for path in appExtension.moduleSearchPaths ?? [] { args += ["-I", try input(path).path] }
@@ -180,6 +152,9 @@ enum MobileAppExtensionBuilder {
                     "-emit-module-path", module.path,
                     "-o", object.path,
                 ]
+                let sourceLabel = swiftSources.count == 1
+                    ? swiftSources[0].lastPathComponent : "\(swiftSources.count) Swift files"
+                try stage("Compiling \(appExtension.name): \(target.name) · \(sourceLabel)")
                 try checked(
                     engine.runSwiftFrontend(
                         arguments: args,
@@ -225,9 +200,11 @@ enum MobileAppExtensionBuilder {
                 link += ["-L", path.path]
             }
         }
+        link += frameworkSearchArguments
         link += ["-F", sdk.sdkURL.appendingPathComponent("System/Library/Frameworks").path]
         for path in appExtension.librarySearchPaths ?? [] { link += ["-L", try input(path).path] }
         link += objects.map(\.path)
+        link += nativeArtifacts.map(\.path)
         for path in appExtension.linkFiles ?? [] { link.append(try input(path).path) }
         link.append(compilerRuntime.path)
         link += ["-lSystem", "-lobjc", "-lc++"]
@@ -240,7 +217,7 @@ enum MobileAppExtensionBuilder {
         for library in appExtension.libraries ?? [] { link += ["-l" + library] }
         link += ["-o", executable.path]
 
-        log("Linking app extension \(appExtension.name)")
+        try stage("Linking app extension \(appExtension.name)")
         log("Extension linker arguments:\n" + link.map { "  " + $0 }.joined(separator: "\n"))
         try checked(
             engine.runMachOLLD(
@@ -274,10 +251,10 @@ enum MobileAppExtensionBuilder {
             let origin = try input(resource.path)
             let directory = (try origin.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true
             for file in try MobileProjectPaths.files(resource.path, root: project.root) {
-                if ["xcassets", "storyboard", "xib"].contains(file.pathExtension)
+                if ["xcassets", "storyboard", "xib", "metal"].contains(file.pathExtension.lowercased())
                     || file.path.contains(".xcassets/") {
                     throw MobileProjectBuildError.invalid(
-                        "Compile extension asset catalogs/storyboards on the host before importing: \(file.lastPathComponent)"
+                        "Compile extension asset catalogs, storyboards, or Metal files on the host before importing: \(file.lastPathComponent)"
                     )
                 }
                 let suffix = directory ? String(file.path.dropFirst(origin.path.count + 1)) : ""

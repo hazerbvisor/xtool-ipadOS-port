@@ -27,6 +27,56 @@ Compiler/linker errors stop the build. Failed builds do not publish an IPA.
 Cancellation takes effect between compiler/linker calls, because native frontend
 calls cannot be safely interrupted inside the app process.
 
+## Build Doctor and retry
+
+Select a target and run Build Doctor in the Build inspector. It checks access
+to project inputs, dependency graphs, common host-only resources, deployment
+version, and the local compiler/SDK requirements without starting a compiler
+or downloading dependencies. **Ready to try** is a static check, not a verified
+build. The build timeline identifies the current compile job (a group of files
+for a whole-module Swift job), dependency resolution, linking, packaging, and
+archive validation. Tap an issue to open its project source; saved logs retain
+diagnostics that refer to the SDK or other files outside the project.
+
+For eligible Swift-only graphs on the managed runtime, an unchanged target's
+object and module can be reused. XTool compares exact source contents, Swift
+arguments, earlier target keys, and the installed compiler/SDK identity. A
+change to an earlier module invalidates later Swift jobs. Every build still
+links and verifies a new archive. External SDKs and graphs using arbitrary
+flags, module maps, native sources, extensions, or binary frameworks compile
+normally. **Fresh Build** uses an isolated compiler cache and neither deletes
+nor relies on shared Swift objects. Cancellation can stop packaging between
+chunks, but a native compiler/linker invocation must return before it stops.
+
+The IPA receipt lists the true archive size, bundle identifier, and deployment
+target. Validation checks the package layout and app metadata; it does not sign,
+install, or test the app. Use **Save IPA to Files** and your ordinary signing
+workflow to open it on a device.
+
+## Importing an Xcode project with prepared assets
+
+XTool can read one supported iOS application target and skip separate unit-test
+and UI-test targets; it never runs the tests on import. Xcode projects that use
+app extensions, other linked products, or Swift package dependencies need a
+host build or a complete declarative mobile build graph. Explicit mobile
+manifests can describe compatible library modules and Foundation-style app
+extensions, without evaluating Package.swift.
+
+Raw asset catalogs still need Xcode's asset compiler. To include them in a
+supported project, build the app on a Mac with its catalogs and copy the
+resulting combined `Assets.car` to `XToolPrepared/Assets.car` inside
+the project. You can also put its partial asset `Info.plist` output at
+`XToolPrepared/AssetInfo.plist` to merge metadata such as icon names.
+For typed assets such as `Image(.brandMark)`, also copy the same iOS target and
+configuration’s Xcode-generated Swift file from DerivedData (search for
+`GeneratedAssetSymbols.swift`) to `XToolPrepared/GeneratedAssetSymbols.swift`.
+Xcode enables symbol generation by default, so XTool requires this file unless
+the project explicitly sets **Generate Asset Symbols** to `NO`. Only disable
+it when the source does not use generated symbols. If you cannot export the
+right file, build the app on a Mac instead. Refresh all prepared files after
+changing catalogs. XTool does not run the asset compiler or validate CoreUI
+asset contents.
+
 ## Recovering a build after XTool closes
 
 Reopen XTool. If the latest saved build has no completion record, **Previous
@@ -80,7 +130,11 @@ Optional target settings:
 
 Optional app settings:
 
-- `linkFiles`: existing object/static-library files to pass to LLD.
+- `linkFiles`: existing objects and static or dynamic libraries to pass to LLD.
+  Package custom dynamic libraries at their runtime paths as well.
+- `binaryFrameworks`: checksum-pinned XCFramework archives. XTool links the
+  arm64 iOS slice and automatically embeds dynamic framework runtimes. Sign
+  them as part of signing the resulting IPA.
 - `librarySearchPaths`, `moduleSearchPaths`, `libraries`, `frameworks`.
 - `resources`: files or directory trees and their destinations within the app.
 - `infoPlist`: project-relative custom plist (privacy strings, URL schemes, etc.).
@@ -151,8 +205,10 @@ targets directly.
 
 For custom static libraries not present in Objects.LinkFileList, supply
 `--link-file /path/to/library.a`; `--framework` and `--library` are repeatable.
-Custom dynamic libraries must be available under the host build directory with
-their `@rpath` name. Asset catalogs, storyboards, Metal shaders and other resources
+Custom dynamic libraries and frameworks must be available under the host build
+directory at their `@rpath` paths. The exporter retains the link inputs and the
+paths under the app's `Frameworks/` directory, including the enclosing bundle
+for a framework. Asset catalogs, storyboards, Metal shaders and other resources
 requiring Apple build tools must be compiled on the host and supplied as assets;
 this exporter is not an Xcode project or build-plugin runner.
 

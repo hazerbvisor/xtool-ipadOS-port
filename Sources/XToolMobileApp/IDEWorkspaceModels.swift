@@ -1,5 +1,25 @@
 import Foundation
 
+enum IDELanguage: String, Sendable {
+    case swift
+    case c
+    case cpp
+    case objectiveC
+    case objectiveCpp
+    case plainText
+
+    static func infer(from fileName: String) -> IDELanguage {
+        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
+        case "swift": return .swift
+        case "c", "h": return .c
+        case "cc", "cpp", "cxx", "hpp", "hh": return .cpp
+        case "m": return .objectiveC
+        case "mm": return .objectiveCpp
+        default: return .plainText
+        }
+    }
+}
+
 struct IDEFileEntry: Identifiable, Hashable, Sendable {
     let id: URL
     let url: URL
@@ -42,6 +62,80 @@ struct IDEDocument: Identifiable, Equatable, Sendable {
         self.language = IDELanguage.infer(from: url.lastPathComponent)
         self.text = text
         self.isDirty = false
+    }
+
+    static func canonicalPath(of url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Opening and navigating to an existing document must not reload its text
+    /// or clear its dirty flag. Only explicitly regenerated, clean files refresh.
+    static func open(_ url: URL, in documents: inout [Self], refreshClean: Bool = false) throws -> URL {
+        let path = canonicalPath(of: url)
+        if let index = documents.firstIndex(where: { $0.id == url || canonicalPath(of: $0.url) == path }) {
+            if refreshClean && !documents[index].isDirty {
+                documents[index].text = try readText(from: url)
+            }
+            return documents[index].id
+        }
+
+        documents.append(Self(url: url, text: try readText(from: url)))
+        return url
+    }
+
+    private static func readText(from url: URL) throws -> String {
+        let values = try url.resourceValues(forKeys: [.fileSizeKey])
+        guard let size = values.fileSize, size <= 2_000_000 else { throw OpenError.fileTooLarge }
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    private enum OpenError: LocalizedError {
+        case fileTooLarge
+        var errorDescription: String? { "Editor files are limited to 2 MB." }
+    }
+}
+
+enum IDEBuildAttemptStatus: Equatable {
+    case idle, running, succeeded, failed, cancelled
+
+    var unsuccessfulSummary: String? {
+        switch self {
+        case .failed: return "Build failed"
+        case .cancelled: return "Build cancelled"
+        default: return nil
+        }
+    }
+}
+
+/// The console log can be cleared or recovered independently of the attempt.
+/// Keep the previous successful export, but never present it as a new result.
+struct IDEBuildAttempt<Artifact> {
+    struct Export {
+        let artifact: Artifact
+        let isPrevious: Bool
+    }
+
+    private(set) var status: IDEBuildAttemptStatus = .idle
+    private var lastSuccess: Artifact?
+
+    var export: Export? {
+        lastSuccess.map { Export(artifact: $0, isPrevious: status != .succeeded) }
+    }
+
+    mutating func start() { status = .running }
+
+    mutating func succeed(with artifact: Artifact) {
+        lastSuccess = artifact
+        status = .succeeded
+    }
+
+    mutating func fail() { status = .failed }
+    mutating func cancel() { status = .cancelled }
+
+    mutating func invalidateExport() {
+        lastSuccess = nil
+        // Route discovery can select a different target during preflight.
+        if status != .running { status = .idle }
     }
 }
 

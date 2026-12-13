@@ -1,0 +1,70 @@
+name: XTool host build
+
+# Copy this file and scripts/xtool-host-build.py into a trusted source repo.
+# A manual run opts into executing that checkout's build scripts on the host.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Project kind
+        type: choice
+        options: [xcode, react-native, flutter, rustudio-kit]
+        default: xcode
+      container:
+        description: Xcode project or workspace, relative to the repo (Xcode / React Native)
+        type: string
+      scheme:
+        description: Shared Xcode scheme (Xcode / React Native)
+        type: string
+      app_name:
+        description: Product's .app name without the extension
+        type: string
+      app_directory:
+        description: App folder relative to the repo; dot for root
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  device:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # For Flutter and React Native, add your existing pinned toolchain and
+      # dependency preparation steps here. Never put signing keys in this job.
+      - name: Build and validate
+        shell: bash
+        env:
+          MODE: "${{ inputs.mode }}"
+          CONTAINER: "${{ inputs.container }}"
+          SCHEME: "${{ inputs.scheme }}"
+          APP_NAME: "${{ inputs.app_name }}"
+          APP_DIRECTORY: "${{ inputs.app_directory }}"
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == rustudio-kit ]]; then
+            rustup target add aarch64-apple-ios
+          fi
+          python3 scripts/xtool-host-build.py "$MODE" \
+            --app-directory "$APP_DIRECTORY" --container "$CONTAINER" \
+            --scheme "$SCHEME" --app-name "$APP_NAME" \
+            --output "$RUNNER_TEMP/xtool-result"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: xtool-device-result
+          path: ${{ runner.temp }}/xtool-result/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: xtool-host-build-log
+          path: ${{ runner.temp }}/xtool-result/build.log
+          if-no-files-found: ignore
+          retention-days: 14

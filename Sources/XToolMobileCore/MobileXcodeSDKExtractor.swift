@@ -30,32 +30,6 @@ public struct MobileSDKImportResult: Sendable, Hashable {
     }
 }
 
-public enum MobileSDKImportError: Error, LocalizedError, Sendable {
-    case invalidXIP(String)
-    case malformedArchive(String)
-    case decompressionFailed(String)
-    case noSDKFound
-    case runtimeUnavailable(String)
-    case invalidSDK(String)
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidXIP(let reason):
-            return "Invalid Xcode XIP: \(reason)"
-        case .malformedArchive(let reason):
-            return "Malformed Xcode archive: \(reason)"
-        case .decompressionFailed(let reason):
-            return "Xcode archive decompression failed: \(reason)"
-        case .noSDKFound:
-            return "No iPhoneOS SDK was found in this Xcode archive."
-        case .runtimeUnavailable(let reason):
-            return "XTool runtime is unavailable: \(reason)"
-        case .invalidSDK(let reason):
-            return "Extracted iPhoneOS SDK is invalid: \(reason)"
-        }
-    }
-}
-
 /// Installs the iPhoneOS SDK embedded in an Apple Xcode `.xip` into XTool's
 /// Application Support runtime without expanding the rest of Xcode.
 ///
@@ -75,7 +49,7 @@ public enum MobileXcodeSDKInstaller {
         ).first else {
             throw MobileSDKImportError.runtimeUnavailable("Application Support directory is missing")
         }
-        return applicationSupport.appendingPathComponent("XToolMobileRuntime", isDirectory: true)
+        return applicationSupport.appendingPathComponent(PreparedToolchain.bundledRuntimeDirectoryName, isDirectory: true)
     }
 
     public static func importFromXcodeXIP(
@@ -97,15 +71,6 @@ public enum MobileXcodeSDKInstaller {
         }
         try fileManager.createDirectory(at: sdkDirectory, withIntermediateDirectories: true)
 
-        let oldSelected = try? toolchain.iPhoneOSSDK(fileManager: fileManager)
-        if toolchain.preferrediPhoneOSSDKName(fileManager: fileManager) == nil,
-           let oldSelected {
-            try toolchain.setPreferrediPhoneOSSDK(
-                named: oldSelected.lastPathComponent,
-                fileManager: fileManager
-            )
-        }
-
         let stagingRoot = runtimeRoot
             .deletingLastPathComponent()
             .appendingPathComponent("XToolSDKImport-\(UUID().uuidString)", isDirectory: true)
@@ -119,52 +84,18 @@ public enum MobileXcodeSDKInstaller {
             progress: progress
         )
 
-        var installed: [String] = []
-        for name in extraction.sdkNames.sorted(by: sdkNameLessThan) {
-            try Task.checkCancellation()
-            let staged = stagingRoot.appendingPathComponent(name, isDirectory: true)
-            try validateSDK(at: staged, name: name, fileManager: fileManager)
-            let destination = sdkDirectory.appendingPathComponent(name, isDirectory: true)
-            try replaceDirectoryAtomically(
-                staged,
-                destination: destination,
-                fileManager: fileManager
-            )
-            installed.append(name)
-        }
-
-        guard !installed.isEmpty else {
-            throw MobileSDKImportError.noSDKFound
-        }
-
-        let activationCandidate = installed.sorted(by: sdkNameLessThan).last!
-        let activationURL = sdkDirectory.appendingPathComponent(activationCandidate, isDirectory: true)
-        let canActivate = toolchain.hasPrebuiltSwiftModule(
-            for: activationURL,
-            fileManager: fileManager
+        try Task.checkCancellation()
+        let oldSelection = try? toolchain.iPhoneOSSDK(fileManager: fileManager).lastPathComponent
+        let installed = try MobileManagedRuntime.installSDKs(
+            from: stagingRoot, named: extraction.sdkNames, into: toolchain, fileManager: fileManager
         )
-
-        let activeName: String?
-        let activationMessage: String
-        if canActivate {
-            try toolchain.setPreferrediPhoneOSSDK(
-                named: activationCandidate,
-                fileManager: fileManager
-            )
-            activeName = activationCandidate
-            activationMessage = "Installed and activated \(activationCandidate)."
-        } else if let oldSelected {
-            try toolchain.setPreferrediPhoneOSSDK(
-                named: oldSelected.lastPathComponent,
-                fileManager: fileManager
-            )
-            activeName = oldSelected.lastPathComponent
-            activationMessage = "Installed \(activationCandidate), but kept \(oldSelected.lastPathComponent) active because XTool does not have a matching prebuilt Swift stdlib module for the imported SDK yet."
-        } else {
-            activeName = nil
-            activationMessage = "Installed \(activationCandidate), but it cannot be activated until XTool has a matching prebuilt Swift stdlib module."
-        }
-
+        let activeName = try? toolchain.iPhoneOSSDK(fileManager: fileManager).lastPathComponent
+        let filesMessage = installed.isEmpty ? "Those SDK versions were already present; nothing was replaced."
+            : "Installed \(installed.joined(separator: ", "))."
+        let activationMessage = filesMessage + (activeName.map {
+            $0 == oldSelection ? " \($0) remains active." : " \($0) is now active."
+        } ?? " No SDK was activated.")
+            + " Choose a compatible SDK in the SDK list when ready."
         await progress(.init(progress: 1, message: activationMessage))
         return MobileSDKImportResult(
             installedSDKNames: installed,
@@ -172,66 +103,6 @@ public enum MobileXcodeSDKInstaller {
             filesWritten: extraction.filesWritten,
             activationMessage: activationMessage
         )
-    }
-
-    private static func validateSDK(
-        at url: URL,
-        name: String,
-        fileManager: FileManager
-    ) throws {
-        var isDirectory: ObjCBool = false
-        guard name.hasPrefix("iPhoneOS"), name.hasSuffix(".sdk"),
-              fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            throw MobileSDKImportError.invalidSDK(name)
-        }
-
-        let settings = url.appendingPathComponent("SDKSettings.json")
-        let frameworks = url.appendingPathComponent("System/Library/Frameworks", isDirectory: true)
-        let usrLib = url.appendingPathComponent("usr/lib", isDirectory: true)
-        guard fileManager.fileExists(atPath: settings.path),
-              fileManager.fileExists(atPath: frameworks.path),
-              fileManager.fileExists(atPath: usrLib.path) else {
-            throw MobileSDKImportError.invalidSDK(
-                "\(name) is missing SDKSettings.json, System/Library/Frameworks, or usr/lib"
-            )
-        }
-    }
-
-    private static func replaceDirectoryAtomically(
-        _ source: URL,
-        destination: URL,
-        fileManager: FileManager
-    ) throws {
-        let parent = destination.deletingLastPathComponent()
-        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
-        guard fileManager.fileExists(atPath: destination.path) else {
-            try fileManager.moveItem(at: source, to: destination)
-            return
-        }
-
-        let backup = parent.appendingPathComponent(
-            ".\(destination.lastPathComponent).xtool-backup-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try fileManager.moveItem(at: destination, to: backup)
-        do {
-            try fileManager.moveItem(at: source, to: destination)
-            try? fileManager.removeItem(at: backup)
-        } catch {
-            try? fileManager.removeItem(at: destination)
-            try? fileManager.moveItem(at: backup, to: destination)
-            throw error
-        }
-    }
-
-    private static func sdkNameLessThan(_ lhs: String, _ rhs: String) -> Bool {
-        sdkVersionComponents(lhs).lexicographicallyPrecedes(sdkVersionComponents(rhs))
-    }
-
-    private static func sdkVersionComponents(_ name: String) -> [Int] {
-        let stem = String(name.dropFirst("iPhoneOS".count).dropLast(".sdk".count))
-        return stem.split(separator: ".").map { Int($0) ?? 0 }
     }
 }
 

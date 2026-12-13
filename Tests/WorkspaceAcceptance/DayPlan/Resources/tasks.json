@@ -1,0 +1,5 @@
+[
+  {"id":"read","title":"Review today's plan","detail":"Choose the three things that matter most."},
+  {"id":"focus","title":"Protect a focus block","detail":"Set aside 25 minutes for the first task."},
+  {"id":"close","title":"Leave a handoff note","detail":"Write down the next action before you stop."}
+]

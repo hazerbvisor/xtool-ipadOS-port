@@ -43,11 +43,37 @@ private final class RecordingCompiler: MobileProjectCompiler, @unchecked Sendabl
     }
 }
 
+private final class CancelDuringPackaging: @unchecked Sendable {
+    private let lock = NSLock()
+    private var packaging = false
+    private var checks = 0
+
+    func receive(_ line: String) {
+        if line == "Packaging unsigned IPA" {
+            lock.lock(); defer { lock.unlock() }
+            packaging = true
+        }
+    }
+
+    func isCancelled() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if packaging { checks += 1 }
+        return packaging && checks == 2
+    }
+}
+
 @main struct ProjectPipelineChecks {
     static func main() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("xtool-project-tests-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
+        try SDKSelectionChecks.run(in: root.appendingPathComponent("SDK-Selection"))
+        try HostAndSwiftPMChecks.run(in: root.appendingPathComponent("Host-And-SwiftPM"))
+        try BuildDiscoveryChecks.run(in: root.appendingPathComponent("BuildDiscovery"))
+        try WorkspaceImportChecks.run(in: root.appendingPathComponent("WorkspaceImport"))
+        try RustudioKitImportChecks.run(in: root.appendingPathComponent("RustudioKitImport"))
+        try NativeArtifactChecks.run(in: root.appendingPathComponent("NativeArtifacts"))
+        try SDKFrameworkProbeChecks.run(in: root.appendingPathComponent("FrameworkProbes"))
         try workspaceChecks(in: root.appendingPathComponent("WorkspaceChecks"))
         let project = try MobileAppStarter.create(in: root)
         let toolchain = PreparedToolchain(root: root.appendingPathComponent("SDKFixture"))
@@ -60,6 +86,37 @@ private final class RecordingCompiler: MobileProjectCompiler, @unchecked Sendabl
             return url
         }
         let runtime = try runtimeArchive("usr/lib/swift/clang/lib/darwin/libclang_rt.ios.a")
+        let imported = try XcodeImportChecks.run(root: root.appendingPathComponent("Xcode-Import", isDirectory: true))
+        try TargetSettingsChecks.run(in: root.appendingPathComponent("TargetSettings"), xcodeProject: imported,
+            toolchain: toolchain, engine: RecordingCompiler())
+        let xcodeEngine = RecordingCompiler()
+        let xcodeOutput = try MobileProjectBuilder.build(project: imported, toolchain: toolchain, engine: xcodeEngine,
+            outputDirectory: root.appendingPathComponent("XcodeBuild"))
+        let xcodeIPA = try Data(contentsOf: xcodeOutput.ipaURL)
+        try require(xcodeEngine.modules == ["Hello"], "Xcode app flows through existing compiler boundary")
+        try require(xcodeIPA.range(of: Data("Payload/Hello.app/message.json".utf8)) != nil, "Xcode resource in IPA")
+        try require(xcodeIPA.range(of: Data("org.example.hello".utf8)) != nil, "Xcode bundle identifier in IPA")
+        try require(xcodeIPA.range(of: Data("Payload/Hello.app/catalyst.txt".utf8)) == nil, "Catalyst-only resource excluded from iPhoneOS IPA")
+        try require(xcodeEngine.swiftArguments.flatMap { $0 }.allSatisfy { !$0.hasSuffix("Catalyst.swift") }, "Catalyst-only source excluded from Swift job")
+        // StoreZIP does not compress the generated Info.plist entry.
+        let openMarker = Data("<?xml".utf8), closeMarker = Data("</plist>".utf8)
+        guard let start = xcodeIPA.range(of: openMarker), let end = xcodeIPA.range(of: closeMarker),
+              start.lowerBound < end.upperBound,
+              let info = try PropertyListSerialization.propertyList(from: xcodeIPA.subdata(in: start.lowerBound..<end.upperBound),
+                  format: nil) as? [String: Any] else {
+            throw MobileProjectBuildError.invalid("Missing imported app Info.plist in IPA")
+        }
+        try require(info["UIDeviceFamily"] as? [Int] == [2], "Xcode iPad-only target is not made universal")
+        try require(info["UISupportedInterfaceOrientations~ipad"] as? [String] == ["UIInterfaceOrientationLandscapeLeft"],
+                    "Xcode orientation is preserved in IPA")
+        try require(info["UIRequiresFullScreen"] as? Bool == true && info["UIApplicationSupportsIndirectInputEvents"] as? Bool == false,
+                    "Xcode-generated Boolean values are preserved")
+        try require((info["UIApplicationSceneManifest"] as? [String: Any])?["UIApplicationSupportsMultipleScenes"] as? Bool == true,
+                    "enabled Xcode scene manifest is emitted")
+        try require(info["UILaunchScreen"] == nil, "disabled Xcode launch-screen generation does not produce a plist entry")
+        try require(!fm.fileExists(atPath: imported.root.appendingPathComponent(MobileAppManifest.filename).path),
+                    "building an imported Xcode project does not write a manifest into it")
+
         let engine = RecordingCompiler()
         let output = try MobileProjectBuilder.build(project: project, toolchain: toolchain, engine: engine,
             outputDirectory: root.appendingPathComponent("Success"))
@@ -83,6 +140,20 @@ private final class RecordingCompiler: MobileProjectCompiler, @unchecked Sendabl
         try require(recoveredSuccess != nil && recoveredSuccess?.wasInterrupted == false, "completed build is not reported as interrupted")
         let successReport = try String(contentsOf: recoveredSuccess!.reportURL, encoding: .utf8)
         try require(successReport.contains("===== Targets/HelloApp/swift.stderr ====="), "recover native diagnostics from new target layout")
+
+        let packagingCancel = CancelDuringPackaging()
+        let cancelledBuilds = root.appendingPathComponent("CancelledDuringPackaging")
+        do {
+            _ = try MobileProjectBuilder.build(project: project, toolchain: toolchain, engine: RecordingCompiler(),
+                outputDirectory: cancelledBuilds, log: packagingCancel.receive, isCancelled: packagingCancel.isCancelled)
+            throw MobileProjectBuildError.invalid("Cancellation during packaging was reported as success.")
+        } catch is CancellationError {
+            let files = FileManager.default.enumerator(atPath: cancelledBuilds.path)
+            try require(!(files?.allObjects.compactMap { $0 as? String }.contains { $0.hasSuffix(".ipa") } ?? false),
+                        "cancelled packaging publishes neither a final IPA nor a staged IPA")
+            let report = try MobileBuildLogRecovery.latest(in: cancelledBuilds)
+            try require(report != nil && report?.wasInterrupted == false, "cancelled packaging leaves a completed cancellation log")
+        }
 
         let obstructedEngine = RecordingCompiler()
         obstructedEngine.obstructLinkOutput = true
@@ -186,6 +257,8 @@ private final class RecordingCompiler: MobileProjectCompiler, @unchecked Sendabl
                 throw NSError(domain: "Invalid IPA path was accepted", code: 1)
             } catch MobileIPAPackager.PackagerError.invalidArchivePath { }
         }
+        try BuildPipelineAuditChecks.run(in: root.appendingPathComponent("BuildPipelineAudit"))
+        try BuildRoadmapChecks.run(in: root.appendingPathComponent("BuildRoadmap"))
         print("PASS: dependency order, multi-file jobs, iOS runtime linkage/discovery/preflight, IPA output, failure handling, cycles and archive paths")
     }
 }
@@ -208,6 +281,16 @@ private func workspaceChecks(in root: URL) throws {
     try require(loopback.scheme == "ws", "localhost development transport remains supported")
     try require(MobileConnectionSettings.githubFailure(status: 401).contains("token"), "credential rejection has actionable guidance")
     try require(MobileConnectionSettings.githubFailure(status: 403, rateLimited: true).contains("limit"), "rate limit differs from permission failure")
+    let commit = String(repeating: "a", count: 40)
+    let rawPath = "Sources/space #? % 名.swift"
+    let rawURL = MobileConnectionSettings.githubPublicSourceURL(repository: "owner/repo", commit: commit, path: rawPath)
+    let rawComponents = rawURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+    try require(rawComponents?.host == "raw.githubusercontent.com" && rawComponents?.scheme == "https",
+                "public GitHub files use the HTTPS raw origin")
+    try require(rawComponents?.path == "/owner/repo/\(commit)/\(rawPath)" && rawComponents?.query == nil && rawComponents?.fragment == nil,
+                "public GitHub files are commit-pinned and quoted as literal paths")
+    try require(MobileConnectionSettings.githubPublicSourceURL(repository: "owner/repo", commit: "main", path: rawPath) == nil,
+                "public source URL does not permit a mutable ref")
     let file = try MobileWorkspaceTools.create("Sources/a.swift", directory: false, in: root)
     try "before".write(to: file, atomically: true, encoding: .utf8)
     for path in ["../escape", "/escape", "Sources/../../escape", ".xtool/chat.json", "a//b"] {
